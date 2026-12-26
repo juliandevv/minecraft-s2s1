@@ -144,16 +144,16 @@ def main() -> None:
     reset_sec = time.perf_counter() - t_reset
     print(f"[m1] MinecraftSim reset in {reset_sec:.1f}s", flush=True)
 
-    import imageio.v2 as imageio
+    import av
 
-    writer = imageio.get_writer(
-        str(video_path),
-        format="FFMPEG",
-        mode="I",
-        fps=int(target_hz),
-        codec="libx264",
-        macro_block_size=1,
-    )
+    first_frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
+    h, w = first_frame.shape[:2]
+    container = av.open(str(video_path), mode="w")
+    stream = container.add_stream("libx264", rate=int(target_hz))
+    stream.width = w
+    stream.height = h
+    stream.pix_fmt = "yuv420p"
+
     tick_dts: list[float] = []
     infer_dts: list[float] = []
     step_dts: list[float] = []
@@ -166,7 +166,9 @@ def main() -> None:
 
                 # Record full-res render frame if available, else obs frame
                 frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
-                writer.append_data(frame)
+                av_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
+                for packet in stream.encode(av_frame):
+                    container.mux(packet)
 
                 # Prepare (B=1, T=1, H, W, C) image tensor for STEVE-1
                 img_t = torch.from_numpy(obs["image"]).to(device=device, non_blocking=True)
@@ -208,7 +210,9 @@ def main() -> None:
                     print(f"[m1] episode ended early at tick {tick+1} (term={terminated}, trunc={truncated})", flush=True)
                     break
     finally:
-        writer.close()
+        for packet in stream.encode():
+            container.mux(packet)
+        container.close()
         sim.close()
 
     # Drop first 5 warmup ticks from steady-state stats
