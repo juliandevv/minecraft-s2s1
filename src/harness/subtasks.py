@@ -81,11 +81,11 @@ SUBTASK_CATALOG: dict[str, SubtaskSpec] = {
     ),
     "acquire_resource": SubtaskSpec(
         subtask_id="acquire_resource",
-        description="Approach and mine/harvest a visible resource block (e.g. tree log, dirt, stone, ore).",
+        description="Approach and mine/harvest a visible resource block or small 2-3 block cluster (e.g. tree trunk, dirt patch, stone).",
         interaction_type="mine",
         interaction_id=2,
         action_mask_profile="gathering",
-        default_budget_ticks=200,
+        default_budget_ticks=280,
         progress_signals=("inventory_gain", "target_visibility", "pose_displacement"),
         failure_signatures=("attack_lock_in", "pose_stall", "visibility_lost", "value_stagnation", "budget_expired"),
         completion_criterion="inventory_increased",

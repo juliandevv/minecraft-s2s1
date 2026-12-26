@@ -94,18 +94,159 @@ def _color_aware_point_mask(
     return mask
 
 
+def _select_cluster_mask(
+    candidates: list[np.ndarray],
+    iou_scores: list[float] | None,
+    center_yx: tuple[int, int] | None,
+    min_area_frac: float = 0.008,
+    max_area_frac: float = 0.16,
+    target_area_frac: float = 0.06,
+    clip_radius_px: int = 44,
+) -> np.ndarray:
+    """Pick a crisp ~2-3 block cluster mask from SAM-2's 3 granularity candidates.
+
+    Prefers masks whose area fraction sits in ``[min_area_frac, max_area_frac]``
+    (closest to ``target_area_frac``, roughly 2-3 adjacent Minecraft blocks at
+    224x224), weighted by SAM-2's IoU confidence. If all candidates spill over
+    ``max_area_frac`` (e.g., SAM-2 grabs an entire grass hillside), clips the
+    smallest candidate to a tight local ellipse around ``center_yx``.
+    """
+    best_mask: np.ndarray | None = None
+    best_score = -1e9
+    scores = iou_scores if (iou_scores and len(iou_scores) == len(candidates)) else [1.0] * len(candidates)
+
+    in_band: list[tuple[float, np.ndarray]] = []
+    for m, iou in zip(candidates, scores):
+        bin_m = (np.asarray(m) > 0).astype(np.uint8)
+        frac = float(bin_m.mean())
+        if min_area_frac <= frac <= max_area_frac:
+            # Favor target_area_frac (~6% = 2-3 blocks) and high SAM-2 IoU
+            area_penalty = abs(frac - target_area_frac) / max(1e-6, max_area_frac)
+            score = float(iou) - 0.65 * area_penalty
+            in_band.append((score, bin_m))
+        else:
+            # Track fallback score just in case none sit in-band
+            score = float(iou) - 2.0 * abs(frac - target_area_frac)
+            if score > best_score:
+                best_score = score
+                best_mask = bin_m
+
+    if in_band:
+        in_band.sort(key=lambda x: x[0], reverse=True)
+        return in_band[0][1]
+
+    # None in-band: pick smallest non-empty candidate and clip around center_yx if too large
+    non_empty = [
+        ((np.asarray(m) > 0).astype(np.uint8), float((np.asarray(m) > 0).mean()))
+        for m in candidates
+        if (np.asarray(m) > 0).any()
+    ]
+    if non_empty:
+        non_empty.sort(key=lambda x: x[1])
+        chosen, frac = non_empty[0]
+        if frac > max_area_frac and center_yx is not None:
+            h, w = chosen.shape[:2]
+            clip = _ellipse_mask(h, w, center_yx[0], center_yx[1], clip_radius_px, clip_radius_px)
+            clipped = (chosen & clip).astype(np.uint8)
+            if clipped.sum() >= 16:
+                return clipped
+        return chosen
+
+    return best_mask if best_mask is not None else np.zeros_like(candidates[0], dtype=np.uint8)
+
+
+class _Sam2Masker:
+    """Lazy-loaded singleton wrapper around HuggingFace ``facebook/sam2.1-hiera-tiny``."""
+
+    _instance: "_Sam2Masker | None" = None
+    _failed: bool = False
+
+    def __init__(self, model_id: str = "facebook/sam2.1-hiera-tiny") -> None:
+        import socket
+        import torch
+        import urllib3.util.connection as urllib3_cn
+        from transformers import Sam2Model, Sam2Processor
+
+        urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        self.processor = Sam2Processor.from_pretrained(model_id)
+        self.model = Sam2Model.from_pretrained(model_id, torch_dtype=self.dtype).to(self.device).eval()
+
+    @classmethod
+    def get(cls) -> "_Sam2Masker | None":
+        if cls._failed:
+            return None
+        if cls._instance is None:
+            try:
+                cls._instance = cls()
+                print("[masking] loaded facebook/sam2.1-hiera-tiny for one-shot tight masks", flush=True)
+            except Exception as exc:
+                cls._failed = True
+                print(f"[masking] SAM-2 unavailable, falling back to bbox/flood-fill: {exc}", flush=True)
+                return None
+        return cls._instance
+
+    def predict(
+        self,
+        frame_rgb: np.ndarray,
+        point_yx_px: tuple[int, int] | None,
+        bbox_yxyx_px: tuple[int, int, int, int] | None,
+    ) -> np.ndarray | None:
+        import torch
+
+        h, w = frame_rgb.shape[:2]
+        pil_img = Image.fromarray(np.asarray(frame_rgb, dtype=np.uint8))
+
+        # Prefer point-only prompting for tight SAM-2 multimask selection;
+        # only include bbox if no point was given OR the bbox itself is already tight (<18% area).
+        proc_kwargs: dict = {"images": pil_img, "return_tensors": "pt"}
+        center_yx = point_yx_px
+        if point_yx_px is not None:
+            py, px = point_yx_px
+            proc_kwargs["input_points"] = [[[[float(px), float(py)]]]]
+            proc_kwargs["input_labels"] = [[[1]]]
+        if bbox_yxyx_px is not None:
+            ymin, xmin, ymax, xmax = bbox_yxyx_px
+            box_area_frac = ((ymax - ymin) * (xmax - xmin)) / float(max(1, h * w))
+            if point_yx_px is None or box_area_frac <= 0.18:
+                proc_kwargs["input_boxes"] = [[[float(xmin), float(ymin), float(xmax), float(ymax)]]]
+            if center_yx is None:
+                center_yx = ((ymin + ymax) // 2, (xmin + xmax) // 2)
+
+        inputs = self.processor(**proc_kwargs)
+        orig_sizes = inputs.get("original_sizes")
+        inputs = {
+            k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
+            if hasattr(v, "to")
+            else v
+            for k, v in inputs.items()
+        }
+        with torch.inference_mode():
+            outputs = self.model(**inputs, multimask_output=True)
+
+        post = self.processor.post_process_masks(outputs.pred_masks.float().cpu(), orig_sizes)[0]
+        # post shape: (num_objs, num_masks, H, W)
+        masks_arr = post[0].numpy()
+        iou_arr = outputs.iou_scores.float().cpu().numpy().reshape(-1).tolist()
+        candidates = [masks_arr[i] for i in range(masks_arr.shape[0])]
+        return _select_cluster_mask(candidates, iou_arr, center_yx=center_yx)
+
+
 def _try_sam2_mask(
     frame_rgb: np.ndarray,
     point_yx_px: tuple[int, int] | None,
     bbox_yxyx_px: tuple[int, int, int, int] | None,
 ) -> np.ndarray | None:
-    """Optional SAM-2 mask prediction if sam2 is installed and configured."""
-    try:
-        import sam2  # noqa: F401
-    except Exception:
+    """One-shot SAM-2.1-hiera-tiny mask prediction via HuggingFace transformers."""
+    masker = _Sam2Masker.get()
+    if masker is None:
         return None
-    # SAM-2 predictor requires explicit model weights; fall back cleanly unless wired.
-    return None
+    try:
+        return masker.predict(frame_rgb, point_yx_px, bbox_yxyx_px)
+    except Exception as exc:
+        print(f"[masking] SAM-2 inference error, falling back: {exc}", flush=True)
+        return None
 
 
 def generate_goal_mask(

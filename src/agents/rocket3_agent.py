@@ -82,6 +82,7 @@ class Rocket3Agent:
         self._prev_action_dropout_t: torch.Tensor = torch.ones((1, 1), dtype=torch.float32, device=self.device)
         self.active_goal: GoalSpec | None = None
         self.has_target_mask: bool = False
+        self.last_mask_area_frac: float = 0.0
         self.reset()
 
     def _compute_goal_cache(self) -> None:
@@ -168,6 +169,7 @@ class Rocket3Agent:
             )
             self._goal_obj_id_t = torch.tensor([[obj_id]], dtype=torch.long, device=self.device)
             self.has_target_mask = bool(goal_mask_np.sum() > 0)
+            self.last_mask_area_frac = float(goal_mask_np.mean())
             self._compute_goal_cache()
 
         if self.reset_memory_on_goal:

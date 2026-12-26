@@ -32,6 +32,7 @@ class DetectorConfig:
     value_stagnation_eps: float = 0.05
     cooldown_ticks: int = 40
     min_ticks_before_failure: int = 40
+    min_inv_gain_for_handoff: int = 1
 
 
 @dataclass
@@ -150,14 +151,19 @@ class StateDetector:
                     self._val_history.popleft()
 
         # 1. Completion trigger: inventory gain during acquisition/hunting (fires once per subtask)
-        if inv_gained and not self._completion_fired and self.subtask_id in ("acquire_resource", "hunt_target"):
+        total_gain_qty = sum(gains.values())
+        if (
+            total_gain_qty >= self.cfg.min_inv_gain_for_handoff
+            and not self._completion_fired
+            and self.subtask_id in ("acquire_resource", "hunt_target")
+        ):
             self._completion_fired = True
             self.last_handoff_tick = tick
             return HandoffSignal(
                 should_handoff=True,
                 reason="inventory_gain",
                 score=1.0,
-                details={"gains": gains, "elapsed": elapsed},
+                details={"gains": gains, "total_gain": total_gain_qty, "elapsed": elapsed},
             )
 
         # 2. Budget expiry (fires once per subtask)

@@ -401,6 +401,7 @@ def main() -> None:
             value_stagnation_eps=float(det_cfg_raw.get("value_stagnation_eps", 0.05)),
             cooldown_ticks=int(det_cfg_raw.get("cooldown_ticks", 40)),
             min_ticks_before_failure=int(det_cfg_raw.get("min_ticks_before_failure", 40)),
+            min_inv_gain_for_handoff=int(det_cfg_raw.get("min_inv_gain_for_handoff", 1)),
         )
     )
     detector.reset_subtask(
@@ -563,8 +564,9 @@ def main() -> None:
                                 note=dec.observation[:80],
                             )
                         )
+                mask_pct = round(float(getattr(agent, "last_mask_area_frac", 0.0)) * 100.0, 1)
                 print(
-                    f"[switch @ tick {tick}] {active_subtask_id} (int={active_interaction}, target={active_target_label!r}, has_mask={has_mask})",
+                    f"[switch @ tick {tick}] {active_subtask_id} (int={active_interaction}, target={active_target_label!r}, has_mask={has_mask}, mask_area={mask_pct}%)",
                     flush=True,
                 )
 
