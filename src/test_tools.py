@@ -8,7 +8,7 @@ import time
 from minestudio.simulator import MinecraftSim
 from minestudio.simulator.entry import check_engine
 
-from tools import execute_fallback_command, parse_inventory, summarize_inventory
+from tools import _run_cmd, execute_fallback_command, parse_inventory, summarize_inventory
 
 
 def main() -> None:
@@ -29,8 +29,7 @@ def main() -> None:
         assert not ok, "Should fail when inventory has no logs"
 
         # 2. Seed 3 oak_logs via command (simulating gathered wood)
-        raw_obs, _, _, raw_info = sim.env.execute_cmd("/give @p minecraft:oak_log 3")
-        obs, info = sim._wrap_obs_info(raw_obs, raw_info)
+        obs, info = _run_cmd(sim, "/give @p minecraft:oak_log 3")
         print(f"[test_tools] after /give 3 oak_log: {summarize_inventory(info)} | raw_slots={parse_inventory(info)}", flush=True)
 
         # 3. Craft planks x3 -> 12 planks, sticks -> 4 sticks, crafting_table -> 1, wooden_pickaxe -> 1

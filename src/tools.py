@@ -127,10 +127,12 @@ def _resolve_ingredient(req: str, counts: Counter[str], needed: int) -> list[tup
     return None
 
 
-def _run_cmd(sim: Any, cmd: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Execute a Minecraft slash command and return wrapped (obs, info)."""
+def _run_cmd(sim: Any, cmd: str, settle_ticks: int = 3) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Execute a Minecraft slash command and step a few noop ticks so inventory syncs."""
     raw_obs, _reward, _done, raw_info = sim.env.execute_cmd(cmd)
     obs, info = sim._wrap_obs_info(raw_obs, raw_info)
+    for _ in range(settle_ticks):
+        obs, _r, _term, _trunc, info = sim.step(sim.noop_action())
     return obs, info
 
 
