@@ -837,14 +837,16 @@ class TestWave3LongTermControl(unittest.TestCase):
         self.assertIn("oak_log", ps.completed_milestones)
         self.assertIn("wooden_pickaxe", ps.completed_milestones)
 
-        # Two consecutive pose_stalls at ~(10, 64, 5) mark an exhausted zone
-        rec1 = SubtaskRecord(0, 60, "acquire_resource", "stone", "mine", "failed", "pose_stall", {}, 0.1)
-        rec2 = SubtaskRecord(60, 120, "acquire_resource", "stone", "mine", "failed", "pose_stall", {}, 0.2)
-        ps.record_subtask_outcome(rec1, pos_xyz=(10.0, 64.0, 5.0), target_hint="stone")
-        self.assertEqual(ps.failed_attempts["stone"], 1)
+        # Four consecutive pose_stalls at ~(10, 64, 5) mark an exhausted zone (2-3 is not enough)
+        for i in range(3):
+            rec = SubtaskRecord(i * 40, (i + 1) * 40, "acquire_resource", "stone", "mine", "failed", "pose_stall", {}, 0.1)
+            ps.record_subtask_outcome(rec, pos_xyz=(10.0 + i * 0.5, 64.0, 5.0), target_hint="stone")
+        self.assertEqual(ps.failed_attempts["stone"], 3)
         self.assertEqual(len(ps.exhausted_zones), 0)
-        ps.record_subtask_outcome(rec2, pos_xyz=(11.0, 64.0, 5.5), target_hint="stone")
-        self.assertEqual(ps.failed_attempts["stone"], 2)
+
+        rec4 = SubtaskRecord(120, 160, "acquire_resource", "stone", "mine", "failed", "pose_stall", {}, 0.2)
+        ps.record_subtask_outcome(rec4, pos_xyz=(11.0, 64.0, 5.5), target_hint="stone")
+        self.assertEqual(ps.failed_attempts["stone"], 4)
         self.assertEqual(len(ps.exhausted_zones), 1)
         self.assertIn("pose_stall", ps.last_failure_explanation)
 
@@ -853,6 +855,12 @@ class TestWave3LongTermControl(unittest.TestCase):
         self.assertIn("PlanState:", s3_block)
         self.assertIn("DEPS Explain", s3_block)
         self.assertIn("relocate >=15m away", s3_block)
+
+        # Auto-expires exhausted zone once player moves >=12m away
+        pose_far = CameraPose(x=25.0, y=64.0, z=5.0, pitch=0.0, yaw=0.0)
+        s3_block_far = ps.format_for_s3(current_pose=pose_far)
+        self.assertEqual(len(ps.exhausted_zones), 0)
+        self.assertNotIn("Exhausted zones:", s3_block_far)
 
         # Success resets failure counter and records milestone
         rec_ok = SubtaskRecord(120, 180, "acquire_resource", "stone", "mine", "succeeded", "inventory_gain", {"cobblestone": 2}, 2.0)
@@ -1019,6 +1027,37 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         self.assertTrue(should_skip_duplicate_s3_tools(tick=901, last_s3_tool_tick=900, cooldown_ticks=20))
         self.assertTrue(should_skip_duplicate_s3_tools(tick=919, last_s3_tool_tick=900, cooldown_ticks=20))
         self.assertFalse(should_skip_duplicate_s3_tools(tick=920, last_s3_tool_tick=900, cooldown_ticks=20))
+
+    def test_wave5a_idempotent_single_instance_and_local_s2_override(self) -> None:
+        sim = _FakeSim()
+        info_owned = {
+            "inventory": {
+                0: {"type": "cobblestone", "quantity": 12},
+                1: {"type": "stick", "quantity": 4},
+                2: {"type": "crafting_table", "quantity": 1},
+                3: {"type": "stone_pickaxe", "quantity": 1},
+                4: {"type": "furnace", "quantity": 1},
+            }
+        }
+        # Already-owned single-instance items must be excluded from list_craftable_commands
+        cmds = list_craftable_commands(info_owned)
+        self.assertNotIn("craft:stone_pickaxe", cmds)
+        self.assertNotIn("craft:furnace", cmds)
+        self.assertNotIn("craft:crafting_table", cmds)
+        self.assertIn("craft:stone_sword", cmds)
+
+        # Calling craft:stone_pickaxe or craft:furnace when already owned is a zero-cost idempotent no-op
+        ok1, msg1, _, _ = execute_fallback_command(sim, "craft:stone_pickaxe", {}, info_owned)
+        ok2, msg2, _, _ = execute_fallback_command(sim, "craft:furnace", {}, info_owned)
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        self.assertIn("already have stone_pickaxe", msg1)
+        self.assertIn("already have furnace", msg2)
+        self.assertEqual(sim.env.cmds_executed, [])
+
+        # Local S2 prompt explicitly overrides 'Explore'/'Relocate' when target is visible
+        s2 = LocalTacticalS2(subtask_catalog=SUBTASK_CATALOG)
+        self.assertIn("Even if the directive says 'Explore' or 'Relocate'", s2._system_prompt)
 
 
 if __name__ == "__main__":

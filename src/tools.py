@@ -63,6 +63,22 @@ RECIPES: dict[str, Recipe] = {
     "torch": Recipe("torch", (("coal", 1), ("stick", 1)), "torch", 4, requires_table=False),
 }
 
+# Single-instance tools & stations: idempotent when already owned (never waste materials or re-wake S3)
+SINGLE_INSTANCE_RECIPES: frozenset[str] = frozenset({
+    "crafting_table",
+    "furnace",
+    "wooden_pickaxe",
+    "wooden_sword",
+    "wooden_axe",
+    "wooden_shovel",
+    "stone_pickaxe",
+    "stone_sword",
+    "stone_axe",
+    "stone_shovel",
+    "iron_pickaxe",
+    "iron_sword",
+})
+
 FUEL_TYPES = ("coal", "charcoal") + PLANK_TYPES + LOG_TYPES
 
 
@@ -191,8 +207,8 @@ def execute_fallback_command(
             return False, f"Unknown recipe '{recipe_name}' (valid: {', '.join(RECIPES)})", obs, info
 
         counts = inventory_counts(info)
-        if recipe_name == "crafting_table" and counts.get("crafting_table", 0) >= 1:
-            return True, "already have crafting_table", obs, info
+        if recipe_name in SINGLE_INSTANCE_RECIPES and counts.get(recipe.output_item, 0) >= 1:
+            return True, f"already have {recipe.output_item}", obs, info
         if recipe.requires_table and counts.get("crafting_table", 0) <= 0:
             return False, f"Cannot craft {recipe_name}: need crafting_table in inventory first", obs, info
 
@@ -281,6 +297,8 @@ def list_craftable_commands(info: dict[str, Any]) -> list[str]:
     counts = inventory_counts(info)
     craftable: list[str] = []
     for name, recipe in RECIPES.items():
+        if name in SINGLE_INSTANCE_RECIPES and counts.get(recipe.output_item, 0) >= 1:
+            continue
         if recipe.requires_table and counts.get("crafting_table", 0) <= 0:
             continue
         working = counts.copy()

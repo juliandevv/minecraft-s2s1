@@ -669,6 +669,7 @@ class StrategicSystem3Orchestrator:
             f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
             f"3. Respect PlanState failed attempts, DEPS failure explanations, and exhausted zones: if a zone is exhausted, instruct local S2 to relocate >=15m away before retrying that target.\n"
             f"4. Set tactical_directive to a concise, action-canonical instruction for the single next physical action local S2 should execute AFTER those commands (e.g., 'Chop oak_log', 'Mine cobblestone', 'Hunt sheep', 'Explore for oak trees'). NEVER start a directive with 'Approach ...' when the goal is to mine, chop, or hunt.\n"
+            f"5. Check the GOAL against INVENTORY on every call. As soon as ALL required items in the GOAL are already in INVENTORY (and any requested equip is done), IMMEDIATELY set goal_complete=true with empty fallback_commands=[].\n"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )

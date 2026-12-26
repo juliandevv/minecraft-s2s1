@@ -161,7 +161,7 @@ class PlanState:
                 f"{rec.subtask_id}({key}) failed via {rec.handoff_reason} "
                 f"(disp={rec.displacement_m:.1f}m, inv={delta_str})"
             )
-            if count >= 2 and pos_xyz is not None:
+            if count >= 4 and pos_xyz is not None:
                 x, z = float(pos_xyz[0]), float(pos_xyz[2])
                 already_near = any(
                     ez.get("target_hint") == key and math.hypot(ez["x"] - x, ez["z"] - z) <= 8.0
@@ -184,8 +184,19 @@ class PlanState:
             self.failed_attempts[cmd] = self.failed_attempts.get(cmd, 0) + 1
             self.last_failure_explanation = f"Tool {cmd} failed: {message}"
 
+    def prune_exhausted_zones(self, current_pose: CameraPose | None, clear_dist_m: float = 12.0) -> None:
+        """Auto-expire any exhausted zone once the player moves ``>= clear_dist_m`` away."""
+        if current_pose is None or not self.exhausted_zones:
+            return
+        self.exhausted_zones = [
+            ez
+            for ez in self.exhausted_zones
+            if math.hypot(current_pose.x - ez["x"], current_pose.z - ez["z"]) < clear_dist_m
+        ]
+
     def format_for_s3(self, current_pose: CameraPose | None = None) -> str:
         """Render a crisp 3-5 line DEPS reflection & plan-state block for S3/S2."""
+        self.prune_exhausted_zones(current_pose, clear_dist_m=12.0)
         ms_str = ", ".join(self.completed_milestones[-10:]) if self.completed_milestones else "none"
         lines = [f"PlanState: phase={self.active_phase or 'init'} | milestones=[{ms_str}]"]
         active_fails = {k: v for k, v in self.failed_attempts.items() if v > 0}
