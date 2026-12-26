@@ -11,7 +11,7 @@ max_episode_ticks = 6000       # 5 minutes at 20 Hz
 [system1]
 model = "steve-1"
 dtype = "bf16"                 # fp16/bf16 autocast on RTX 3500 Ada tensor cores
-cfg_lambda = 6.0               # classifier-free guidance (recommended 5.0 - 7.0)
+cfg_lambda = 3.5               # lowered from 6.0 after breadth sweep (eliminated hotbar thrash & attack lock-in)
 default_prompt = "chop trees"
 default_max_ticks = 200        # ~10 seconds per primitive
 
@@ -20,28 +20,28 @@ provider = "google-genai"
 model = "gemini-3.5-flash-lite"
 media_resolution = "medium"    # 560 img tokens (avoid default HIGH = 1,120 tokens)
 thinking_level = "minimal"     # keep p95 latency ~1s on 4s polling cadence
-poll_interval_sec = 4.0        # async polling cadence (3 - 5 s)
+poll_interval_sec = 6.0        # deliberate async polling cadence
 history_length = 5             # rolling window of recent actions in prompt context
 frame_max_dim = 512            # downscale screenshots before API upload
 
 [watchdog]
-enabled = true
-window_sec = 3.0               # compare frames separated by 3 seconds
-ssim_stall_threshold = 0.96    # trigger immediate System 2 replan if scene is static
+enabled = false                # disabled: let System 2 + progress counters handle recovery gracefully
 
 [skills]
+# Pruned to empirically verified STEVE-1 prompts (see ctrl/docs/research/2026-12-26_steve1-behavior-breadth.md)
 allowed = [
   "chop trees",
   "get dirt",
-  "collect dirt",
-  "mine stone",
-  "gather wood",
-  "explore",
-  "walk forward",
-  "swim",
-  "look around",
-  "build a dirt tower",
   "dig down",
-  "dig a hole",
+  "mine stone",
+  "place dirt blocks",
+  "climb up",
+  "swim",
   "kill sheep",
+]
+gathering = [
+  "chop trees",
+  "get dirt",
+  "dig down",
+  "mine stone",
 ]

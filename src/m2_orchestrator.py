@@ -217,6 +217,7 @@ def main() -> None:
     parser.add_argument("--empty-hand-on-switch", action="store_true", help="Select an empty hotbar slot on skill switch so STEVE-1 does not place gathered blocks")
     parser.add_argument("--min-skill-ticks", type=int, default=0, help="Minimum ticks to dwell on a skill before allowing non-emergency switches")
     parser.add_argument("--poll-interval", type=float, default=None, help="Override [system2].poll_interval_sec")
+    parser.add_argument("--no-action-mask", action="store_true", help="Disable skill-scoped action masking")
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -230,6 +231,8 @@ def main() -> None:
     s2_cfg = cfg["system2"]
     wd_cfg = cfg["watchdog"]
     allowed_skills: list[str] = list(cfg["skills"]["allowed"])
+    gathering_skills: set[str] = set(cfg["skills"].get("gathering", ["chop trees", "get dirt", "dig down", "mine stone"]))
+    mask_enabled = not args.no_action_mask
 
     target_hz = float(sim_cfg.get("target_hz", 20))
     obs_size = tuple(sim_cfg.get("obs_size", [128, 128]))
@@ -330,6 +333,7 @@ def main() -> None:
     skill_switches = 0
     tool_calls = 0
     stall_triggers = 0
+    masked_counts = {"use": 0, "hotbar": 0, "inventory": 0, "drop": 0}
     current_skill = initial_skill
     last_ssim: float | None = None
     peak_smi_mb = get_nvidia_smi_mem_mb() or 0
@@ -426,7 +430,27 @@ def main() -> None:
                 torch.cuda.synchronize()
 
                 action = {k: v[0, 0].detach().cpu().numpy() for k, v in action_t.items()}
-                obs, reward, terminated, truncated, info = sim.step(action)
+                if mask_enabled:
+                    env_action = sim.agent_action_to_env_action(action)
+                    if int(np.asarray(env_action.get("inventory", 0)).item()) != 0:
+                        masked_counts["inventory"] += 1
+                    env_action["inventory"] = 0
+                    if int(np.asarray(env_action.get("drop", 0)).item()) != 0:
+                        masked_counts["drop"] += 1
+                    env_action["drop"] = 0
+                    for s_i in range(1, 10):
+                        if int(np.asarray(env_action.get(f"hotbar.{s_i}", 0)).item()) != 0:
+                            masked_counts["hotbar"] += 1
+                        env_action[f"hotbar.{s_i}"] = 0
+                    if current_skill in gathering_skills:
+                        if int(np.asarray(env_action.get("use", 0)).item()) != 0:
+                            masked_counts["use"] += 1
+                        env_action["use"] = 0
+                    raw_obs, reward, done, raw_info = sim.env.step(env_action)
+                    obs, info = sim._wrap_obs_info(raw_obs, raw_info)
+                    terminated, truncated = bool(done), False
+                else:
+                    obs, reward, terminated, truncated, info = sim.step(action)
 
                 tick_dts.append(time.perf_counter() - t0)
 
@@ -472,6 +496,10 @@ def main() -> None:
         "config": str(args.config),
         "goal": args.goal,
         "s2_model": s2_cfg["model"],
+        "cfg_lambda": cfg_lambda,
+        "watchdog_enabled": wd_enabled,
+        "action_mask_enabled": mask_enabled,
+        "masked_counts": masked_counts,
         "tools_enabled": not args.no_tools,
         "reset_memory_on_switch": args.reset_memory_on_switch,
         "ticks_completed": len(tick_dts),
