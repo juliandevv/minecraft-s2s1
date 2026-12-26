@@ -666,7 +666,7 @@ class StrategicSystem3Orchestrator:
             f"3 planks + 2 sticks -> wooden_pickaxe, 3 cobblestone + 2 sticks -> stone_pickaxe; always equip wooden_pickaxe before mining stone).\n"
             f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
             f"3. Respect PlanState failed attempts, DEPS failure explanations, and exhausted zones: if a zone is exhausted, instruct local S2 to relocate >=15m away before retrying that target.\n"
-            f"4. Set tactical_directive to the single next physical gathering/digging/hunting action local S2 should execute AFTER those commands.\n"
+            f"4. Set tactical_directive to a concise, action-canonical instruction for the single next physical action local S2 should execute AFTER those commands (e.g., 'Chop oak_log', 'Mine cobblestone', 'Hunt sheep', 'Explore for oak trees'). NEVER start a directive with 'Approach ...' when the goal is to mine, chop, or hunt.\n"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )

@@ -19,7 +19,7 @@ pause_on_replan = true         # Fix B: hold still on handoff replan so O_g == O
 soft_replan_no_pause = true    # RTC-inspired continuous execution: only pause on hard triggers
 temperature = 1.0              # Ablation showed T<0.8 + top-p freezes camera on 0-deg bin; keep native T=1.0
 max_cam_deg = 12.0             # Safety slew-rate ceiling above natural p95 (10 deg/tick)
-cam_ema_alpha = 0.0            # Optional camera slew EMA smoothing (0.0 = disabled)
+cam_ema_alpha = 0.25           # Lightweight camera slew EMA smoothing (0.0 = disabled)
 scan_explore = false           # Use Gemini never-blank approach pointing
 ego_primitives = true          # Design 1: back_up, turn_left/right, level_pitch, look_down ("home" primitives)
 reproject_3d = true            # Design 1: 2D->3D pinhole ray re-projection onto live frame during async polls

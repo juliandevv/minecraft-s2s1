@@ -227,7 +227,7 @@ class LocalTacticalS2:
             '{"s":subtask,"t":target_1_2_words,"p":[x,y]|null,"e":bool}.\n'
             f"Subtasks (s): {ids}.\n"
             "Rules:\n"
-            "1. In mining range -> acquire_resource (not approach_target).\n"
+            "1. acquire_resource (for blocks/logs/stone/ore) and hunt_target (for mobs/sheep/animals) ALREADY walk toward AND mine/attack — use them directly even if the target is several blocks away. Only use approach_target for non-destructive navigation to a landmark.\n"
             "2. Digging down/mining stone & pitch<+30deg -> look_down (p=null); once pitch>=+30deg -> acquire_resource on ground/stone.\n"
             f"3. Stuck/occluded -> {ego_str} (p=null). If pose_stall occurred on a ledge/pit/terrain, use jump_forward to climb out (or back_up if blocked by a solid wall).\n"
             "4. NEVER default p to [500,500]. Point p=[x,y] (0..1000, x=left->right, y=top->bottom) at the EXACT visible target pixel, or set s=\"explore_for\" and p=null if not clearly visible.\n"
