@@ -178,6 +178,30 @@ class TestStateDetector(unittest.TestCase):
         self.assertIsNotNone(triggered)
         self.assertEqual(triggered.reason, "attack_lock_in")
 
+    def test_engaged_mining_suppresses_false_attack_and_pose_stall(self) -> None:
+        det = StateDetector(
+            DetectorConfig(
+                attack_window_ticks=40,
+                pose_window_ticks=40,
+                min_ticks_before_failure=10,
+                cooldown_ticks=10,
+            )
+        )
+        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=250, initial_inventory={}, has_target_mask=True)
+        # Actively mining a clearly visible target (vis=0.95, val=+1.0) while standing still for 60 ticks
+        # must NOT falsely fire attack_lock_in or pose_stall.
+        for t in range(1, 65):
+            sig = det.update(
+                StepObservation(
+                    tick=t,
+                    position_xyz=(0.0, 64.0, 0.0),
+                    inventory_counts={},
+                    attack_active=True,
+                    policy_ctx=PolicyContext(value=1.0, visibility=0.95),
+                )
+            )
+            self.assertFalse(sig.should_handoff, f"Unexpected handoff at tick {t}: {sig}")
+
     def test_pose_stall(self) -> None:
         cfg = DetectorConfig(pose_window_ticks=50, min_displacement_m=1.0, min_ticks_before_failure=30)
         det = StateDetector(cfg)

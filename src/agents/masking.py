@@ -52,8 +52,8 @@ def _color_aware_point_mask(
     frame_rgb: np.ndarray,
     cy: int,
     cx: int,
-    max_radius: int = 26,
-    min_radius: int = 10,
+    max_radius: int = 28,
+    min_radius: int = 14,
     color_thresh: float = 42.0,
 ) -> np.ndarray:
     """Build a compact mask around ``(cy, cx)`` combining color similarity and a core ellipse."""

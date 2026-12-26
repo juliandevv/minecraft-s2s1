@@ -183,8 +183,21 @@ class StateDetector:
         if (tick - self.last_handoff_tick) < self.cfg.cooldown_ticks:
             return HandoffSignal(should_handoff=False, reason="cooldown", score=0.0)
 
-        # 3. Air-punching / attack lock-in
-        if not inv_gained and len(self._attacks) >= self.cfg.attack_window_ticks // 2:
+    # 3. Air-punching / attack lock-in
+        # When policy reports high visibility + positive value during mining/hunting,
+        # the agent is actively breaking a target block (bare-hand wood = 60 ticks);
+        # require a much longer timeout (2.2x window) before declaring a lock-in.
+        actively_engaged = (
+            self.subtask_id in ("acquire_resource", "hunt_target")
+            and self.has_target_mask
+            and vis is not None
+            and vis >= 0.55
+            and (val is None or val > 0.0)
+        )
+        effective_attack_ticks = (
+            int(self.cfg.attack_window_ticks * 2.2) if actively_engaged else self.cfg.attack_window_ticks
+        )
+        if not inv_gained and elapsed >= effective_attack_ticks and len(self._attacks) >= self.cfg.attack_window_ticks // 2:
             span = tick - self._attacks[0][0]
             if span >= self.cfg.attack_window_ticks - 2:
                 attack_rate = sum(a for _, a in self._attacks) / float(len(self._attacks))
@@ -194,12 +207,18 @@ class StateDetector:
                         should_handoff=True,
                         reason="attack_lock_in",
                         score=attack_rate,
-                        details={"attack_rate": round(attack_rate, 3), "elapsed": elapsed},
+                        details={"attack_rate": round(attack_rate, 3), "elapsed": elapsed, "engaged": actively_engaged},
                     )
 
         # 4. Pose displacement stall
+        # Standing still while actively mining/attacking a visible target is expected
+        # contact manipulation, NOT a navigation stall.
         dxz: float | None = None
-        if not inv_gained and len(self._poses) >= 2:
+        recent_attack_rate = (
+            sum(a for _, a in self._attacks) / float(len(self._attacks)) if self._attacks else 0.0
+        )
+        suppress_pose_stall = actively_engaged and recent_attack_rate >= 0.35
+        if not inv_gained and not suppress_pose_stall and len(self._poses) >= 2:
             span = tick - self._poses[0][0]
             if span >= self.cfg.pose_window_ticks - 2:
                 dxz = _xz_distance(self._poses[0][1], self._poses[-1][1])
