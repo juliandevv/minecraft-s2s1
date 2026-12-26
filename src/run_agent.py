@@ -103,6 +103,7 @@ class HarnessBridge:
         self.latest_policy_summary: str = ""
         self.pending_reason: str = "init"
         self.s3_pending_reason: str = "init"
+        self.last_s3_escalate_tick: int = -10_000
         self.current_directive: str = ""
         self.current_target_hint: str = ""
 
@@ -305,7 +306,12 @@ def local_s2_worker_loop(
         )
         bridge.post_decision(tick, decision, frame, pose, meta, reason)
         if decision is not None:
-            if meta.get("needs_s3"):
+            if (
+                meta.get("needs_s3")
+                and reason != "s3_directive_update"
+                and (tick - bridge.last_s3_escalate_tick) >= 200
+            ):
+                bridge.last_s3_escalate_tick = tick
                 bridge.request_s3_replan(tick, "s2_escalate")
             print(
                 f"[local-s2 @ tick {tick}] trigger={reason} subtask={decision.subtask_id} "
@@ -826,7 +832,7 @@ def main() -> None:
 
                 s3_dec = bridge.consume_s3_decision()
                 if s3_dec is not None:
-                    prev_dir, _ = bridge.get_directive()
+                    _prev_dir, prev_hint = bridge.get_directive()
                     bridge.set_directive(s3_dec.tactical_directive, s3_dec.target_hint)
                     any_tool_ok = False
                     if s3_dec.fallback_commands and not args.no_tools:
@@ -845,11 +851,14 @@ def main() -> None:
                         last_s3_inv_counts = dict(cur_inv_counts)
                         last_s3_craftable = _format_craftable()
                         last_s3_inv_trigger_tick = tick
-                    dir_changed = bool(
-                        s3_dec.tactical_directive
-                        and s3_dec.tactical_directive.strip().lower() != prev_dir.strip().lower()
+                    hint_changed = bool(
+                        s3_dec.target_hint
+                        and prev_hint
+                        and s3_dec.target_hint.strip().lower() != prev_hint.strip().lower()
                     )
-                    if any_tool_ok or dir_changed:
+                    # Only interrupt S1/S2 when a tool ran or the strategic target class changed
+                    # (never on mere wording changes, which caused S2<->S3 ping-pong loops).
+                    if any_tool_ok or hint_changed:
                         bridge.update_snapshot(
                             tick,
                             frame,

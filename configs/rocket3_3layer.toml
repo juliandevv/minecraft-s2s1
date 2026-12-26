@@ -45,7 +45,7 @@ model = "Qwen3VL-4B-Instruct-Q4_K_M"
 poll_interval_sec = 10.0       # Event-driven tactical cadence; StateDetector wakes S2 immediately (~500ms)
 frame_max_dim = 512
 jpeg_quality = 80
-max_tokens = 60
+max_tokens = 80
 timeout_sec = 10.0
 
 [detector]
