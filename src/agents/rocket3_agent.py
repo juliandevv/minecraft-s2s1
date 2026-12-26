@@ -48,6 +48,7 @@ class Rocket3Agent:
         reset_memory_on_goal: bool = False,
         obs_size: tuple[int, int] = (224, 224),
         use_sam2: bool = False,
+        cache_goal_encoding: bool = True,
     ) -> None:
         self.repo_id = repo_id
         self.filename = filename
@@ -57,6 +58,7 @@ class Rocket3Agent:
         self.reset_memory_on_goal = reset_memory_on_goal
         self.obs_size = (int(obs_size[0]), int(obs_size[1]))
         self.use_sam2 = use_sam2
+        self.cache_goal_encoding = cache_goal_encoding
 
         if checkpoint_path is not None and Path(checkpoint_path).is_file():
             resolved_ckpt = str(Path(checkpoint_path).expanduser().resolve())
@@ -73,15 +75,33 @@ class Rocket3Agent:
         self._goal_image_t: torch.Tensor | None = None
         self._goal_mask_t: torch.Tensor | None = None
         self._goal_obj_id_t: torch.Tensor | None = None
+        self._cached_goal_patches: torch.Tensor | None = None
+        self._zero_long = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+        self._one_long = torch.ones((1, 1), dtype=torch.long, device=self.device)
         self._env_prev_action: dict[str, torch.Tensor] | None = None
         self._prev_action_dropout_t: torch.Tensor = torch.ones((1, 1), dtype=torch.float32, device=self.device)
         self.active_goal: GoalSpec | None = None
         self.has_target_mask: bool = False
         self.reset()
 
+    def _compute_goal_cache(self) -> None:
+        if not self.cache_goal_encoding or self._goal_image_t is None or self._goal_mask_t is None:
+            self._cached_goal_patches = None
+            return
+        cross_view = {
+            "cross_view_image": self._goal_image_t,
+            "cross_view_obj_mask": self._goal_mask_t,
+        }
+        with torch.inference_mode():
+            if self.amp_dtype is not None:
+                with torch.amp.autocast("cuda", dtype=self.amp_dtype):
+                    self._cached_goal_patches = self.policy.encode_goal_patches(cross_view)
+            else:
+                self._cached_goal_patches = self.policy.encode_goal_patches(cross_view)
+
     def _zero_prev_action(self) -> dict[str, torch.Tensor]:
         action: dict[str, torch.Tensor] = {
-            key.replace("_", "."): torch.zeros((1, 1), dtype=torch.long, device=self.device)
+            key.replace("_", "."): self._zero_long
             for key in BINARY_ACTION_KEYS
         }
         action["camera"] = torch.zeros((1, 1, 2), dtype=torch.float32, device=self.device)
@@ -93,6 +113,7 @@ class Rocket3Agent:
         self._goal_mask_t = torch.zeros((1, 1, h, w), dtype=torch.uint8, device=self.device)
         self._goal_obj_id_t = torch.tensor([[-1]], dtype=torch.long, device=self.device)
         self.has_target_mask = False
+        self._compute_goal_cache()
 
     def reset(self) -> None:
         with torch.inference_mode():
@@ -113,9 +134,7 @@ class Rocket3Agent:
         for key in BINARY_ACTION_KEYS:
             env_key = key.replace("_", ".")
             val = int(np.asarray(env_action.get(env_key, 0)).item())
-            self._env_prev_action[env_key] = torch.tensor(
-                [[1 if val != 0 else 0]], dtype=torch.long, device=self.device
-            )
+            self._env_prev_action[env_key] = self._one_long if val != 0 else self._zero_long
 
     def set_goal(self, goal: GoalSpec) -> None:
         self.active_goal = goal
@@ -149,6 +168,7 @@ class Rocket3Agent:
             )
             self._goal_obj_id_t = torch.tensor([[obj_id]], dtype=torch.long, device=self.device)
             self.has_target_mask = bool(goal_mask_np.sum() > 0)
+            self._compute_goal_cache()
 
         if self.reset_memory_on_goal:
             with torch.inference_mode():
@@ -176,9 +196,17 @@ class Rocket3Agent:
         with torch.inference_mode():
             if self.amp_dtype is not None:
                 with torch.amp.autocast("cuda", dtype=self.amp_dtype):
-                    latents, self._state_in = self.policy(input=model_input, state_in=self._state_in)
+                    latents, self._state_in = self.policy(
+                        input=model_input,
+                        state_in=self._state_in,
+                        cached_goal_patches=self._cached_goal_patches,
+                    )
             else:
-                latents, self._state_in = self.policy(input=model_input, state_in=self._state_in)
+                latents, self._state_in = self.policy(
+                    input=model_input,
+                    state_in=self._state_in,
+                    cached_goal_patches=self._cached_goal_patches,
+                )
 
             action_t = self.policy.pi_head.sample(latents["pi_logits"], deterministic=self.deterministic)
             if self.device.type == "cuda":

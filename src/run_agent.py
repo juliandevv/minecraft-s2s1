@@ -230,7 +230,12 @@ def s2_worker_loop(
             print(f"[s2 @ tick {tick}] ERROR: {meta}", flush=True)
 
 
-def build_agent(cfg: dict[str, Any], backend_override: str | None, ckpt_override: str | None) -> tuple[str, ActionAgent]:
+def build_agent(
+    cfg: dict[str, Any],
+    backend_override: str | None,
+    ckpt_override: str | None,
+    cache_goal_encoding: bool = True,
+) -> tuple[str, ActionAgent]:
     s1_cfg = cfg["system1"]
     sim_cfg = cfg["sim"]
     backend = (backend_override or s1_cfg.get("backend", "rocket3")).lower().strip()
@@ -249,6 +254,7 @@ def build_agent(cfg: dict[str, Any], backend_override: str | None, ckpt_override
             reset_memory_on_goal=reset_mem,
             obs_size=(obs_size[0], obs_size[1]),
             use_sam2=bool(s1_cfg.get("use_sam2", False)),
+            cache_goal_encoding=cache_goal_encoding,
         )
         return "rocket3", agent
 
@@ -284,6 +290,8 @@ def main() -> None:
     parser.add_argument("--poll-interval", type=float, default=None)
     parser.add_argument("--no-tools", action="store_true")
     parser.add_argument("--no-action-mask", action="store_true")
+    parser.add_argument("--no-goal-cache", action="store_true", help="Disable ROCKET-3 static goal-patch caching (for A/B profiling)")
+    parser.add_argument("--no-video", action="store_true", help="Skip H.264 MP4 recording (for pure control-loop profiling)")
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -323,7 +331,9 @@ def main() -> None:
 
     check_engine(skip_confirmation=True)
     torch.cuda.reset_peak_memory_stats()
-    backend_name, agent = build_agent(cfg, args.backend, args.checkpoint)
+    backend_name, agent = build_agent(
+        cfg, args.backend, args.checkpoint, cache_goal_encoding=not args.no_goal_cache
+    )
 
     print(
         f"[run_agent] backend={backend_name} | obs_size={obs_size} | S2={s2_cfg['model']} | "
@@ -342,12 +352,15 @@ def main() -> None:
     agent.reset()
 
     first_frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
-    h, w = first_frame.shape[:2]
-    container = av.open(str(video_path), mode="w")
-    stream = container.add_stream("libx264", rate=int(target_hz))
-    stream.width = w
-    stream.height = h
-    stream.pix_fmt = "yuv420p"
+    container = None
+    stream = None
+    if not args.no_video:
+        h, w = first_frame.shape[:2]
+        container = av.open(str(video_path), mode="w")
+        stream = container.add_stream("libx264", rate=int(target_hz))
+        stream.width = w
+        stream.height = h
+        stream.pix_fmt = "yuv420p"
 
     memory = StructuredMemory(
         max_records=int(s2_cfg.get("max_records", 8)),
@@ -414,6 +427,10 @@ def main() -> None:
     last_handoff_reason = "init"
 
     tick_dts: list[float] = []
+    stage_video_ms: list[float] = []
+    stage_s1_ms: list[float] = []
+    stage_sim_ms: list[float] = []
+    stage_harness_ms: list[float] = []
     subtask_switches = 0
     tool_calls = 0
     handoff_counts: dict[str, int] = {}
@@ -430,9 +447,13 @@ def main() -> None:
             t0 = time.perf_counter()
 
             frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
-            av_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
-            for packet in stream.encode(av_frame):
-                container.mux(packet)
+            t_vid0 = time.perf_counter()
+            if stream is not None and container is not None:
+                av_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
+                for packet in stream.encode(av_frame):
+                    container.mux(packet)
+            t_vid1 = time.perf_counter()
+            stage_video_ms.append((t_vid1 - t_vid0) * 1e3)
 
             cur_inv_counts = dict(inventory_counts(info))
             cur_inv_summary = summarize_inventory(info)
@@ -536,7 +557,10 @@ def main() -> None:
                 )
 
             # System 1 forward pass
+            t_s1_0 = time.perf_counter()
             action, policy_ctx = agent.act(obs)
+            t_s1_1 = time.perf_counter()
+            stage_s1_ms.append((t_s1_1 - t_s1_0) * 1e3)
             if policy_ctx.visibility is not None:
                 vis_samples.append(policy_ctx.visibility)
             if policy_ctx.value is not None:
@@ -551,8 +575,11 @@ def main() -> None:
             if hasattr(agent, "record_env_action"):
                 agent.record_env_action(env_action)
 
+            t_sim0 = time.perf_counter()
             raw_obs, _reward, done, raw_info = sim.env.step(env_action)
             obs, info = sim._wrap_obs_info(raw_obs, raw_info)
+            t_sim1 = time.perf_counter()
+            stage_sim_ms.append((t_sim1 - t_sim0) * 1e3)
             terminated = bool(done)
 
             # Update snapshot for background S2 thread
@@ -578,7 +605,11 @@ def main() -> None:
                     flush=True,
                 )
 
-            tick_dts.append(time.perf_counter() - t0)
+            tick_dt = time.perf_counter() - t0
+            tick_dts.append(tick_dt)
+            stage_harness_ms.append(
+                max(0.0, tick_dt * 1e3 - stage_video_ms[-1] - stage_s1_ms[-1] - stage_sim_ms[-1])
+            )
 
             if (tick + 1) % 100 == 0:
                 cur_smi = get_nvidia_smi_mem_mb() or 0
@@ -599,9 +630,10 @@ def main() -> None:
         bridge.stop_event.set()
         bridge.replan_event.set()
         worker.join(timeout=5.0)
-        for packet in stream.encode():
-            container.mux(packet)
-        container.close()
+        if stream is not None and container is not None:
+            for packet in stream.encode():
+                container.mux(packet)
+            container.close()
         sim.close()
 
     with events_path.open("w", encoding="utf-8") as f:
@@ -622,10 +654,19 @@ def main() -> None:
         else None
     )
 
+    def _stage_stats(vals: list[float]) -> dict[str, float]:
+        arr = vals[5:] if len(vals) > 10 else vals
+        m = float(np.mean(arr)) if arr else 0.0
+        p95 = float(np.percentile(arr, 95)) if arr else 0.0
+        pct = (m / mean_tick_ms * 100.0) if mean_tick_ms > 0 else 0.0
+        return {"mean_ms": round(m, 2), "p95_ms": round(p95, 2), "pct_of_tick": round(pct, 1)}
+
     summary = {
         "run_id": f"{backend_name}_{run_stamp}",
         "timestamp_utc": run_stamp,
         "backend": backend_name,
+        "cache_goal_encoding": not args.no_goal_cache,
+        "video_enabled": not args.no_video,
         "host": platform.node(),
         "gpu": torch.cuda.get_device_name(0),
         "git_sha": get_git_sha(Path.cwd()),
@@ -637,6 +678,12 @@ def main() -> None:
         "mean_hz": round(mean_hz, 2),
         "mean_tick_ms": round(mean_tick_ms, 2),
         "p95_tick_ms": round(p95_tick_ms, 2),
+        "latency_breakdown_ms": {
+            "s1_act": _stage_stats(stage_s1_ms),
+            "sim_step": _stage_stats(stage_sim_ms),
+            "video_encode": _stage_stats(stage_video_ms),
+            "harness_and_misc": _stage_stats(stage_harness_ms),
+        },
         "peak_torch_vram_mb": peak_torch_mb,
         "peak_nvidia_smi_vram_mb": peak_smi_mb,
         "subtask_switches": subtask_switches,

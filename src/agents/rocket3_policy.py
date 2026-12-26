@@ -188,18 +188,8 @@ class RocketPolicy(MinePolicy, PyTorchModelHubMixin):
         for param in self.view_backbone.parameters():
             param.requires_grad = False
 
-    def encode_view_tokens(
-        self, agent_view: torch.Tensor, cross_view: dict
-    ) -> torch.Tensor:
-        """Fuse RGB O_t, RGB O_g and binary M_g into ``(B, T, N, D)`` tokens."""
-        b, t = agent_view.shape[:2]
-
-        agent_rgb = rearrange(agent_view, "b t h w c -> (b t) c h w")
-        agent_rgb = self.transforms(agent_rgb)
-        agent_patches = self.view_backbone(agent_rgb)[-1]
-        agent_patches = self.updim_obs(agent_patches)
-        agent_patches = rearrange(agent_patches, "b c h w -> b (h w) c")
-
+    def encode_goal_patches(self, cross_view: dict) -> torch.Tensor:
+        """Encode static cross-view RGB O_g and binary mask M_g into ``(B*T, N_g, D)`` patches."""
         goal_rgb = rearrange(cross_view["cross_view_image"], "b t h w c -> (b t) c h w")
         goal_rgb = self.transforms(goal_rgb)
         goal_rgb_patches = self.view_backbone(goal_rgb)[-1]
@@ -210,7 +200,28 @@ class RocketPolicy(MinePolicy, PyTorchModelHubMixin):
 
         goal_patches = torch.cat([goal_rgb_patches, goal_mask_patches], dim=1)
         goal_patches = self.updim_cross(goal_patches)
-        goal_patches = rearrange(goal_patches, "b c h w -> b (h w) c")
+        return rearrange(goal_patches, "b c h w -> b (h w) c")
+
+    def encode_view_tokens(
+        self,
+        agent_view: torch.Tensor,
+        cross_view: dict,
+        cached_goal_patches: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Fuse RGB O_t, RGB O_g and binary M_g into ``(B, T, N, D)`` tokens."""
+        b, t = agent_view.shape[:2]
+
+        agent_rgb = rearrange(agent_view, "b t h w c -> (b t) c h w")
+        agent_rgb = self.transforms(agent_rgb)
+        agent_patches = self.view_backbone(agent_rgb)[-1]
+        agent_patches = self.updim_obs(agent_patches)
+        agent_patches = rearrange(agent_patches, "b c h w -> b (h w) c")
+
+        goal_patches = (
+            cached_goal_patches
+            if cached_goal_patches is not None
+            else self.encode_goal_patches(cross_view)
+        )
 
         query_tokens = self.view_cls_tokens.expand(agent_patches.shape[0], -1, -1)
         spatial_tokens = torch.cat([query_tokens, agent_patches, goal_patches], dim=1)
@@ -235,12 +246,18 @@ class RocketPolicy(MinePolicy, PyTorchModelHubMixin):
         return temporal_features, memory
 
     def forward(
-        self, input: dict, state_in: list[torch.Tensor] | None = None, **kwargs
+        self,
+        input: dict,
+        state_in: list[torch.Tensor] | None = None,
+        cached_goal_patches: torch.Tensor | None = None,
+        **kwargs,
     ) -> tuple[dict, list[torch.Tensor]]:
         """Return policy/value and auxiliary outputs, plus recurrent state."""
         b, t = input["image"].shape[:2]
 
-        view_tokens = self.encode_view_tokens(input["image"], input["cross_view"])
+        view_tokens = self.encode_view_tokens(
+            input["image"], input["cross_view"], cached_goal_patches=cached_goal_patches
+        )
 
         event_token = self.interaction(input["cross_view"]["cross_view_obj_id"] + 1)
         event_token = rearrange(event_token, "b t c -> b t 1 c")
