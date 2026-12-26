@@ -45,3 +45,14 @@ gathering = [
   "dig down",
   "mine stone",
 ]
+
+[skills.cfg_lambda]
+# Per-skill CFG guidance scales tuned from 20-trial breadth sweep
+"chop trees" = 6.0
+"get dirt" = 3.5
+"dig down" = 5.0
+"mine stone" = 6.0
+"place dirt blocks" = 6.0
+"climb up" = 6.0
+"swim" = 6.0
+"kill sheep" = 6.0

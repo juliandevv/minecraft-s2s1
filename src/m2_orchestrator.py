@@ -232,6 +232,7 @@ def main() -> None:
     wd_cfg = cfg["watchdog"]
     allowed_skills: list[str] = list(cfg["skills"]["allowed"])
     gathering_skills: set[str] = set(cfg["skills"].get("gathering", ["chop trees", "get dirt", "dig down", "mine stone"]))
+    skill_cfg_map: dict[str, float] = {k: float(v) for k, v in cfg["skills"].get("cfg_lambda", {}).items()}
     mask_enabled = not args.no_action_mask
 
     target_hz = float(sim_cfg.get("target_hz", 20))
@@ -277,8 +278,10 @@ def main() -> None:
 
     def get_condition(skill: str) -> dict[str, Any]:
         if skill not in embed_cache:
+            scale = skill_cfg_map.get(skill, cfg_lambda)
+            print(f"[s1] encoding skill {skill!r} with cfg_lambda={scale}", flush=True)
             with torch.inference_mode():
-                embed_cache[skill] = model.prepare_condition({"cond_scale": cfg_lambda, "text": skill})
+                embed_cache[skill] = model.prepare_condition({"cond_scale": scale, "text": skill})
         return embed_cache[skill]
 
     condition = get_condition(initial_skill)
@@ -496,7 +499,8 @@ def main() -> None:
         "config": str(args.config),
         "goal": args.goal,
         "s2_model": s2_cfg["model"],
-        "cfg_lambda": cfg_lambda,
+        "cfg_lambda_default": cfg_lambda,
+        "skill_cfg_lambda": {s: skill_cfg_map.get(s, cfg_lambda) for s in embed_cache},
         "watchdog_enabled": wd_enabled,
         "action_mask_enabled": mask_enabled,
         "masked_counts": masked_counts,
