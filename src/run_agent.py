@@ -33,7 +33,7 @@ from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
 from harness.bridge import HarnessBridge, should_pause_on_trigger, should_wake_s2_on_s3
 from harness.detector import DetectorConfig, StateDetector, StepObservation
-from harness.geometry import CameraPose, maybe_reproject_target
+from harness.geometry import CameraPose, estimate_target_world_xyz, maybe_reproject_target
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, PolicyContext
 from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord, make_landmark_thumb
 from harness.subtasks import SUBTASK_CATALOG, build_active_catalog, get_subtask
@@ -550,6 +550,8 @@ def main() -> None:
     def _format_craftable() -> str:
         if not crafting_memory:
             return ""
+        if hasattr(env, "format_available_tools"):
+            return env.format_available_tools()
         cmds = env.list_available_tools()
         return ", ".join(cmds) if cmds else "(none)"
 
@@ -597,7 +599,12 @@ def main() -> None:
     last_s3_inv_trigger_tick = -1000
     s3_milestone_items = (
         "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log",
-        "cobblestone", "coal", "iron_ore", "wooden_pickaxe", "stone_pickaxe", "crafting_table",
+        "oak_planks", "birch_planks", "spruce_planks", "stick",
+        "crafting_table", "furnace", "cobblestone", "coal", "iron_ore", "raw_iron", "iron_ingot",
+        "wooden_pickaxe", "wooden_sword", "wooden_axe", "wooden_shovel",
+        "stone_pickaxe", "stone_sword", "stone_axe", "stone_shovel",
+        "iron_pickaxe", "iron_sword",
+        "mutton", "cooked_mutton", "white_wool", "wool", "beef", "porkchop", "leather",
     )
 
     active_subtask_id = "explore_for"
@@ -684,6 +691,9 @@ def main() -> None:
                 if s3_dec is not None:
                     prev_dir, prev_hint = bridge.get_directive()
                     bridge.set_directive(s3_dec.tactical_directive, s3_dec.target_hint)
+                    with bridge.lock:
+                        memory.plan_state.set_phase(s3_dec.tactical_directive, s3_dec.target_hint)
+                        memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
                     any_tool_ok = False
                     if s3_dec.fallback_commands and not args.no_tools:
                         for cmd in s3_dec.fallback_commands:
@@ -696,6 +706,8 @@ def main() -> None:
                             with bridge.lock:
                                 if crafting_memory:
                                     memory.add_tool_result(tick, cmd, ok, msg)
+                                memory.plan_state.record_tool_outcome(cmd, ok, msg)
+                                memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
                                 bridge.events.append({"tick": tick, "type": "tool", "cmd": cmd, "ok": ok, "msg": msg})
                             print(f"[s3-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
                         last_s3_inv_counts = dict(cur_inv_counts)
@@ -766,6 +778,8 @@ def main() -> None:
                     with bridge.lock:
                         if crafting_memory:
                             memory.add_tool_result(tick, dec.fallback_command, ok, msg)
+                        memory.plan_state.record_tool_outcome(dec.fallback_command, ok, msg)
+                        memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
                         bridge.events.append({"tick": tick, "type": "tool", "cmd": dec.fallback_command, "ok": ok, "msg": msg})
                     print(f"[tool @ tick {tick}] {dec.fallback_command} -> ok={ok}: {msg}", flush=True)
 
@@ -789,6 +803,9 @@ def main() -> None:
                     )
                     with bridge.lock:
                         memory.add_record(rec)
+                        _, cur_hint_for_plan = bridge.get_directive()
+                        memory.plan_state.record_subtask_outcome(rec, pos_xyz=cur_pos, target_hint=cur_hint_for_plan)
+                        memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
 
                 # Apply new GoalSpec to System 1 agent (optional 2D->3D ray re-projection onto live frame)
                 spec = get_subtask(dec.subtask_id)
@@ -856,11 +873,20 @@ def main() -> None:
                         position_xyz=cur_pos,
                     )
                     if dec.target_label and (dec.target_point_yx or dec.target_bbox_yxyx):
+                        lm_pos = cur_pos
+                        if cur_pose is not None and eff_pt is not None:
+                            lm_pos = estimate_target_world_xyz(
+                                cur_pose,
+                                eff_pt,
+                                range_m=4.0,
+                                width=int(render_size[0]),
+                                height=int(render_size[1]),
+                            )
                         memory.add_landmark(
                             LandmarkSnapshot(
                                 tick=tick,
                                 label=dec.target_label,
-                                position_xyz=cur_pos,
+                                position_xyz=lm_pos,
                                 note=dec.observation[:80],
                                 image_thumb=make_landmark_thumb(eff_goal_frame),
                             )

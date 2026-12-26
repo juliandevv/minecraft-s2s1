@@ -16,6 +16,7 @@ from harness.interfaces import EnvStepResult
 from tools import (
     _run_cmd,
     execute_fallback_command,
+    format_craftable_summary,
     inventory_counts as _mc_inventory_counts,
     list_craftable_commands,
     summarize_inventory as _mc_summarize_inventory,
@@ -257,6 +258,9 @@ class MineStudioAdapter:
 
     def list_available_tools(self) -> list[str]:
         return list_craftable_commands(self._info)
+
+    def format_available_tools(self) -> str:
+        return format_craftable_summary(self._info)
 
     def current_frame(self) -> np.ndarray:
         return self._frame_from_state()

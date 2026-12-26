@@ -130,6 +130,22 @@ def reproject_norm_point(
     return (int(round(proj[0])), int(round(proj[1])))
 
 
+def estimate_target_world_xyz(
+    pose: CameraPose,
+    point_yx: tuple[float, float],
+    range_m: float = 4.0,
+    width: int = 640,
+    height: int = 360,
+    fov_y_deg: float = 70.0,
+) -> tuple[float, float, float]:
+    """Estimate 3D world ``(x, y, z)`` of a normalized 2D ``(y, x)`` point at ``range_m``."""
+    ray = unproject_norm_yx_to_world_ray(
+        point_yx[0], point_yx[1], pose, width=width, height=height, fov_y_deg=fov_y_deg
+    )
+    world_pt = pose.eye_xyz() + float(range_m) * ray
+    return (float(world_pt[0]), float(world_pt[1]), float(world_pt[2]))
+
+
 def maybe_reproject_target(
     dec_frame: np.ndarray,
     live_frame: np.ndarray,

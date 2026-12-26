@@ -56,14 +56,36 @@ RECIPES: dict[str, Recipe] = {
     "stone_pickaxe": Recipe("stone_pickaxe", (("cobblestone", 3), ("stick", 2)), "stone_pickaxe", 1, requires_table=True),
     "stone_axe": Recipe("stone_axe", (("cobblestone", 3), ("stick", 2)), "stone_axe", 1, requires_table=True),
     "stone_sword": Recipe("stone_sword", (("cobblestone", 2), ("stick", 1)), "stone_sword", 1, requires_table=True),
+    "stone_shovel": Recipe("stone_shovel", (("cobblestone", 1), ("stick", 2)), "stone_shovel", 1, requires_table=True),
+    "iron_pickaxe": Recipe("iron_pickaxe", (("iron_ingot", 3), ("stick", 2)), "iron_pickaxe", 1, requires_table=True),
+    "iron_sword": Recipe("iron_sword", (("iron_ingot", 2), ("stick", 1)), "iron_sword", 1, requires_table=True),
     "furnace": Recipe("furnace", (("cobblestone", 8),), "furnace", 1, requires_table=True),
     "torch": Recipe("torch", (("coal", 1), ("stick", 1)), "torch", 4, requires_table=False),
 }
 
+FUEL_TYPES = ("coal", "charcoal") + PLANK_TYPES + LOG_TYPES
+
+
+@dataclass(frozen=True)
+class SmeltRecipe:
+    """A deterministic smelting recipe requiring a ``furnace`` and 1 fuel + 1 raw item."""
+
+    name: str
+    raw_items: tuple[str, ...]
+    output_item: str
+
+
+SMELT_RECIPES: dict[str, SmeltRecipe] = {
+    "iron_ingot": SmeltRecipe("iron_ingot", ("iron_ore", "raw_iron"), "iron_ingot"),
+    "cooked_mutton": SmeltRecipe("cooked_mutton", ("mutton",), "cooked_mutton"),
+}
+
 ALLOWED_FALLBACK_HELP = (
-    "craft:planks, craft:sticks, craft:crafting_table, craft:wooden_pickaxe, "
-    "craft:wooden_axe, craft:wooden_sword, craft:stone_pickaxe, craft:stone_axe, "
-    "craft:furnace, craft:torch, equip:<item_name>, hotbar:<1-9>"
+    "craft:planks, craft:sticks, craft:crafting_table, craft:furnace, craft:torch, "
+    "craft:wooden_pickaxe, craft:wooden_axe, craft:wooden_sword, craft:wooden_shovel, "
+    "craft:stone_pickaxe, craft:stone_axe, craft:stone_sword, craft:stone_shovel, "
+    "craft:iron_pickaxe, craft:iron_sword, smelt:iron_ingot, smelt:cooked_mutton, "
+    "equip:<item_name>, hotbar:<1-9>"
 )
 
 
@@ -162,6 +184,8 @@ def execute_fallback_command(
 
     if cmd.startswith("craft:"):
         recipe_name = cmd.split(":", 1)[1].strip()
+        if recipe_name == "oak_planks":
+            recipe_name = "planks"
         recipe = RECIPES.get(recipe_name)
         if recipe is None:
             return False, f"Unknown recipe '{recipe_name}' (valid: {', '.join(RECIPES)})", obs, info
@@ -185,6 +209,32 @@ def execute_fallback_command(
             obs, info = _run_cmd(sim, f"/clear @p minecraft:{item_id} {take}")
         obs, info = _run_cmd(sim, f"/give @p minecraft:{recipe.output_item} {recipe.output_count}")
         return True, f"Crafted {recipe.output_count}x {recipe.output_item}", obs, info
+
+    if cmd.startswith("smelt:"):
+        smelt_name = cmd.split(":", 1)[1].strip()
+        srec = SMELT_RECIPES.get(smelt_name)
+        if srec is None:
+            return False, f"Unknown smelt recipe '{smelt_name}' (valid: {', '.join(SMELT_RECIPES)})", obs, info
+
+        counts = inventory_counts(info)
+        if counts.get("furnace", 0) <= 0:
+            return False, f"Cannot smelt {smelt_name}: need furnace in inventory first", obs, info
+
+        raw_item = next((r for r in srec.raw_items if counts.get(r, 0) > 0), None)
+        if raw_item is None:
+            return False, f"Cannot smelt {smelt_name}: need one of {', '.join(srec.raw_items)}", obs, info
+
+        # Reserve raw item before resolving fuel
+        working = counts.copy()
+        working[raw_item] -= 1
+        fuel_item = next((f for f in FUEL_TYPES if working.get(f, 0) > 0), None)
+        if fuel_item is None:
+            return False, f"Cannot smelt {smelt_name}: need fuel (coal/charcoal/planks/log)", obs, info
+
+        obs, info = _run_cmd(sim, f"/clear @p minecraft:{raw_item} 1")
+        obs, info = _run_cmd(sim, f"/clear @p minecraft:{fuel_item} 1")
+        obs, info = _run_cmd(sim, f"/give @p minecraft:{srec.output_item} 1")
+        return True, f"Smelted 1x {srec.output_item} (used {raw_item} + {fuel_item})", obs, info
 
     if cmd.startswith("hotbar:"):
         slot_str = cmd.split(":", 1)[1].strip()
@@ -242,4 +292,32 @@ def list_craftable_commands(info: dict[str, Any]) -> list[str]:
                 working[item_id] -= take
         if ok:
             craftable.append(f"craft:{name}")
+
+    if counts.get("furnace", 0) > 0:
+        for sname, srec in SMELT_RECIPES.items():
+            raw_item = next((r for r in srec.raw_items if counts.get(r, 0) > 0), None)
+            if raw_item is None:
+                continue
+            working = counts.copy()
+            working[raw_item] -= 1
+            if any(working.get(f, 0) > 0 for f in FUEL_TYPES):
+                craftable.append(f"smelt:{sname}")
+
     return craftable
+
+
+def format_craftable_summary(info: dict[str, Any]) -> str:
+    """Format craftable/smeltable commands plus a concise wood/plank resource-planning note."""
+    cmds = list_craftable_commands(info)
+    base = ", ".join(cmds) if cmds else "(none)"
+    counts = inventory_counts(info)
+    total_logs = sum(counts.get(k, 0) for k in LOG_TYPES)
+    total_planks = sum(counts.get(k, 0) for k in PLANK_TYPES)
+    has_table = counts.get("crafting_table", 0) > 0
+    has_pick = any(counts.get(k, 0) > 0 for k in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe"))
+    if not has_pick and (not has_table) and (total_logs * 4 + total_planks) > 0 and total_planks < 6:
+        base += (
+            " [Resource note: crafting_table needs 4 planks and wooden_pickaxe needs 3 planks + 2 sticks "
+            "(9 planks / 3 logs total); do NOT craft sticks before having crafting_table or >=6 planks.]"
+        )
+    return base

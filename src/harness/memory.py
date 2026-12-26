@@ -98,6 +98,115 @@ class LandmarkSnapshot:
         return f"tick {self.tick}: {self.label} @ {loc_str}{suffix}"
 
 
+_PLAN_MILESTONE_ITEMS: tuple[str, ...] = (
+    "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log",
+    "oak_planks", "birch_planks", "spruce_planks", "stick",
+    "crafting_table", "furnace", "cobblestone", "coal", "iron_ore", "raw_iron", "iron_ingot",
+    "wooden_pickaxe", "wooden_sword", "stone_pickaxe", "stone_sword", "iron_pickaxe", "iron_sword",
+    "mutton", "cooked_mutton", "white_wool", "beef", "porkchop", "leather",
+)
+
+
+@dataclass
+class PlanState:
+    """Long-horizon S3 plan state with DEPS failure reflection and exhausted-zone memory."""
+
+    active_phase: str = ""
+    active_target_hint: str = ""
+    completed_milestones: list[str] = field(default_factory=list)
+    failed_attempts: dict[str, int] = field(default_factory=dict)
+    last_failure_explanation: str = ""
+    exhausted_zones: list[dict[str, Any]] = field(default_factory=list)
+    max_exhausted_zones: int = 6
+
+    def set_phase(self, directive: str, target_hint: str = "") -> None:
+        if directive:
+            self.active_phase = directive.strip()
+        if target_hint:
+            self.active_target_hint = target_hint.strip().lower()
+
+    def record_milestone(self, label: str) -> None:
+        lbl = label.strip()
+        if lbl and lbl not in self.completed_milestones:
+            self.completed_milestones.append(lbl)
+
+    def update_milestones_from_inventory(self, inv_counts: dict[str, int]) -> None:
+        for item, qty in inv_counts.items():
+            if qty <= 0:
+                continue
+            low = item.lower()
+            if low in _PLAN_MILESTONE_ITEMS or low.endswith("_log") or low.endswith("_planks") or low.endswith("_wool"):
+                self.record_milestone(low)
+
+    def record_subtask_outcome(
+        self,
+        rec: SubtaskRecord,
+        pos_xyz: tuple[float, float, float] | None = None,
+        target_hint: str = "",
+    ) -> None:
+        key = (target_hint or rec.target_label or rec.subtask_id).strip().lower()
+        pos_gains = {k: v for k, v in rec.inv_delta.items() if v > 0}
+        if pos_gains or rec.outcome == "succeeded":
+            self.failed_attempts[key] = 0
+            for item in pos_gains:
+                if item.lower() in _PLAN_MILESTONE_ITEMS or item.lower().endswith(("_log", "_planks", "_wool")):
+                    self.record_milestone(item.lower())
+            return
+
+        if rec.handoff_reason in ("pose_stall", "visibility_lost", "value_drop", "hazard") or rec.outcome == "failed":
+            count = self.failed_attempts.get(key, 0) + 1
+            self.failed_attempts[key] = count
+            delta_str = ", ".join(f"{k}:{v:+d}" for k, v in sorted(rec.inv_delta.items()) if v != 0) or "none"
+            self.last_failure_explanation = (
+                f"{rec.subtask_id}({key}) failed via {rec.handoff_reason} "
+                f"(disp={rec.displacement_m:.1f}m, inv={delta_str})"
+            )
+            if count >= 2 and pos_xyz is not None:
+                x, z = float(pos_xyz[0]), float(pos_xyz[2])
+                already_near = any(
+                    ez.get("target_hint") == key and math.hypot(ez["x"] - x, ez["z"] - z) <= 8.0
+                    for ez in self.exhausted_zones
+                )
+                if not already_near:
+                    self.exhausted_zones.append(
+                        {"x": round(x, 1), "z": round(z, 1), "target_hint": key, "reason": rec.handoff_reason}
+                    )
+                    if len(self.exhausted_zones) > self.max_exhausted_zones:
+                        self.exhausted_zones.pop(0)
+
+    def record_tool_outcome(self, command: str, ok: bool, message: str) -> None:
+        cmd = command.strip().lower()
+        if ok:
+            self.failed_attempts[cmd] = 0
+            if cmd.startswith(("craft:", "smelt:", "equip:")):
+                self.record_milestone(cmd)
+        else:
+            self.failed_attempts[cmd] = self.failed_attempts.get(cmd, 0) + 1
+            self.last_failure_explanation = f"Tool {cmd} failed: {message}"
+
+    def format_for_s3(self, current_pose: CameraPose | None = None) -> str:
+        """Render a crisp 3-5 line DEPS reflection & plan-state block for S3/S2."""
+        ms_str = ", ".join(self.completed_milestones[-10:]) if self.completed_milestones else "none"
+        lines = [f"PlanState: phase={self.active_phase or 'init'} | milestones=[{ms_str}]"]
+        active_fails = {k: v for k, v in self.failed_attempts.items() if v > 0}
+        if active_fails:
+            fail_str = ", ".join(f"{k}:{v}" for k, v in sorted(active_fails.items()))
+            lines.append(f"Failed attempts: {fail_str}")
+        if self.last_failure_explanation:
+            lines.append(f"Last failure (DEPS Explain): {self.last_failure_explanation}")
+        if self.exhausted_zones:
+            zone_notes: list[str] = []
+            for ez in self.exhausted_zones[-3:]:
+                dist_note = ""
+                if current_pose is not None:
+                    d = math.hypot(current_pose.x - ez["x"], current_pose.z - ez["z"])
+                    if d < 15.0:
+                        dist_note = f" [YOU ARE {d:.0f}m AWAY — relocate >=15m away before retrying {ez['target_hint']}]"
+                zone_notes.append(f"({ez['x']:.0f},{ez['z']:.0f}) {ez['target_hint']} ({ez['reason']}){dist_note}")
+            lines.append("Exhausted zones: " + "; ".join(zone_notes))
+        return "\n".join(lines)
+
+
 class StructuredMemory:
     """Working state + recent subtask outcomes + visual landmark snapshots."""
 
@@ -105,6 +214,7 @@ class StructuredMemory:
         self.records: collections.deque[SubtaskRecord] = collections.deque(maxlen=max_records)
         self.landmarks: collections.deque[LandmarkSnapshot] = collections.deque(maxlen=max_landmarks)
         self.tool_history: collections.deque[str] = collections.deque(maxlen=6)
+        self.plan_state = PlanState()
         self.working_state: dict[str, Any] = {
             "goal": "",
             "active_subtask": "explore_for",
@@ -148,7 +258,7 @@ class StructuredMemory:
         return thumbs
 
     def format_for_planner(self, current_pose: CameraPose | None = None) -> str:
-        """Render concise working state, recent subtasks, and ego-relative landmarks for System 2."""
+        """Render concise working state, PlanState, recent subtasks, and ego-relative landmarks."""
         lines: list[str] = []
         ws = self.working_state
         pos = ws.get("position_xyz")
@@ -157,6 +267,7 @@ class StructuredMemory:
             f"Working state: active={ws.get('active_subtask')} target={ws.get('active_target') or 'none'} "
             f"| pos={pos_str} | last_trigger={ws.get('last_handoff_reason')}"
         )
+        lines.append(self.plan_state.format_for_s3(current_pose=current_pose))
 
         lines.append("Recent subtask executions:")
         if self.records:
@@ -178,12 +289,24 @@ class StructuredMemory:
         return "\n".join(lines)
 
     def format_compact_for_local_s2(self, max_records: int = 2) -> str:
-        """Ultra-compact recent subtask summary (~30-50 tokens) for fast local S2."""
+        """Ultra-compact recent subtask progress + stuck telemetry for fast local S2."""
         if not self.records:
             return "Recent: none"
         recent = list(self.records)[-max_records:]
-        items = [
-            f"{r.subtask_id}({r.target_label or r.interaction_type})->{r.outcome}[{r.handoff_reason}]"
-            for r in recent
-        ]
-        return "Recent: " + "; ".join(items)
+        stuck_count = 0
+        for r in reversed(self.records):
+            has_gain = any(v > 0 for v in r.inv_delta.values())
+            if (r.handoff_reason in ("pose_stall", "visibility_lost") or (r.displacement_m < 0.4 and not has_gain)) and r.outcome != "succeeded":
+                stuck_count += 1
+            else:
+                break
+
+        items: list[str] = []
+        for r in recent:
+            delta_str = ",".join(f"{k}:{v:+d}" for k, v in sorted(r.inv_delta.items()) if v != 0) or "0"
+            items.append(
+                f"{r.subtask_id}({r.target_label or r.interaction_type})->{r.outcome}"
+                f"[{r.handoff_reason},disp={r.displacement_m:.1f}m,inv={delta_str}]"
+            )
+        suffix = f" | stuck={stuck_count}" if stuck_count > 0 else ""
+        return "Recent: " + "; ".join(items) + suffix

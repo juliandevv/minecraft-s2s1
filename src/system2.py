@@ -664,7 +664,8 @@ class StrategicSystem3Orchestrator:
             f"in fallback_commands in dependency order (remember: 1 log -> 4 planks, 2 planks -> 4 sticks, 4 planks -> crafting_table, "
             f"3 planks + 2 sticks -> wooden_pickaxe, 3 cobblestone + 2 sticks -> stone_pickaxe; always equip wooden_pickaxe before mining stone).\n"
             f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
-            f"3. Set tactical_directive to the single next physical gathering/digging action local S2 should execute AFTER those commands.\n"
+            f"3. Respect PlanState failed attempts, DEPS failure explanations, and exhausted zones: if a zone is exhausted, instruct local S2 to relocate >=15m away before retrying that target.\n"
+            f"4. Set tactical_directive to the single next physical gathering/digging/hunting action local S2 should execute AFTER those commands.\n"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )

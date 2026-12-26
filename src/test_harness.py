@@ -35,10 +35,16 @@ from harness.bridge import (  # noqa: E402
     should_wake_s2_on_s3,
 )
 from harness.detector import DetectorConfig, StateDetector, StepObservation  # noqa: E402
-from harness.geometry import CameraPose, maybe_reproject_target, reproject_norm_point  # noqa: E402
+from harness.geometry import (  # noqa: E402
+    CameraPose,
+    estimate_target_world_xyz,
+    maybe_reproject_target,
+    reproject_norm_point,
+)
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, HandoffSignal, PolicyContext  # noqa: E402
 from harness.memory import (  # noqa: E402
     LandmarkSnapshot,
+    PlanState,
     StructuredMemory,
     SubtaskRecord,
     make_landmark_thumb,
@@ -51,7 +57,11 @@ from harness.subtasks import (  # noqa: E402
     get_subtask,
     resolve_interaction_id,
 )
-from tools import list_craftable_commands  # noqa: E402
+from tools import (  # noqa: E402
+    execute_fallback_command,
+    format_craftable_summary,
+    list_craftable_commands,
+)
 
 
 class DummyAgent:
@@ -805,6 +815,98 @@ class TestWave1Upgrades(unittest.TestCase):
             cam_ema_alpha=0.5,
         )
         self.assertAlmostEqual(res2.camera_delta_deg[0], 7.5, places=3)
+
+
+class TestWave3LongTermControl(unittest.TestCase):
+    def test_plan_state_milestones_deps_and_exhausted_zones(self) -> None:
+        ps = PlanState()
+        ps.set_phase("Mine 3 cobblestone", "stone")
+        ps.update_milestones_from_inventory({"oak_log": 2, "wooden_pickaxe": 1})
+        self.assertIn("oak_log", ps.completed_milestones)
+        self.assertIn("wooden_pickaxe", ps.completed_milestones)
+
+        # Two consecutive pose_stalls at ~(10, 64, 5) mark an exhausted zone
+        rec1 = SubtaskRecord(0, 60, "acquire_resource", "stone", "mine", "failed", "pose_stall", {}, 0.1)
+        rec2 = SubtaskRecord(60, 120, "acquire_resource", "stone", "mine", "failed", "pose_stall", {}, 0.2)
+        ps.record_subtask_outcome(rec1, pos_xyz=(10.0, 64.0, 5.0), target_hint="stone")
+        self.assertEqual(ps.failed_attempts["stone"], 1)
+        self.assertEqual(len(ps.exhausted_zones), 0)
+        ps.record_subtask_outcome(rec2, pos_xyz=(11.0, 64.0, 5.5), target_hint="stone")
+        self.assertEqual(ps.failed_attempts["stone"], 2)
+        self.assertEqual(len(ps.exhausted_zones), 1)
+        self.assertIn("pose_stall", ps.last_failure_explanation)
+
+        pose_near = CameraPose(x=12.0, y=64.0, z=6.0, pitch=0.0, yaw=0.0)
+        s3_block = ps.format_for_s3(current_pose=pose_near)
+        self.assertIn("PlanState:", s3_block)
+        self.assertIn("DEPS Explain", s3_block)
+        self.assertIn("relocate >=15m away", s3_block)
+
+        # Success resets failure counter and records milestone
+        rec_ok = SubtaskRecord(120, 180, "acquire_resource", "stone", "mine", "succeeded", "inventory_gain", {"cobblestone": 2}, 2.0)
+        ps.record_subtask_outcome(rec_ok, pos_xyz=(30.0, 64.0, 5.0), target_hint="stone")
+        self.assertEqual(ps.failed_attempts["stone"], 0)
+        self.assertIn("cobblestone", ps.completed_milestones)
+
+    def test_estimate_target_world_xyz_and_bearing_consistency(self) -> None:
+        pose = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+        # Center point (500, 500) at yaw=0 projects straight ahead along +Z at range 4.0 m
+        wx, wy, wz = estimate_target_world_xyz(pose, (500, 500), range_m=4.0)
+        self.assertAlmostEqual(wx, 0.0, places=2)
+        self.assertAlmostEqual(wz, 4.0, places=2)
+        dist, bearing = relative_bearing_deg(pose, (wx, wy, wz))
+        self.assertAlmostEqual(dist, 4.0, places=2)
+        self.assertAlmostEqual(bearing, 0.0, places=1)
+
+        # Point on right half of screen (x=800) should yield positive right bearing
+        right_xyz = estimate_target_world_xyz(pose, (500, 800), range_m=4.0)
+        _, right_bearing = relative_bearing_deg(pose, right_xyz)
+        self.assertGreater(right_bearing, 15.0)
+
+    def test_compact_local_s2_stuck_telemetry(self) -> None:
+        mem = StructuredMemory()
+        mem.add_record(SubtaskRecord(0, 40, "approach_target", "oak_log", "approach", "failed", "pose_stall", {}, 0.1))
+        mem.add_record(SubtaskRecord(40, 80, "acquire_resource", "oak_log", "mine", "interrupted", "pose_stall", {}, 0.2))
+        compact = mem.format_compact_for_local_s2(max_records=2)
+        self.assertIn("disp=0.1m", compact)
+        self.assertIn("stuck=2", compact)
+
+    def test_expanded_tools_recipes_smelt_and_plank_note(self) -> None:
+        info_stone = {
+            "inventory": {
+                0: {"type": "cobblestone", "quantity": 8},
+                1: {"type": "stick", "quantity": 2},
+                2: {"type": "crafting_table", "quantity": 1},
+            }
+        }
+        cmds = list_craftable_commands(info_stone)
+        self.assertIn("craft:furnace", cmds)
+        self.assertIn("craft:stone_sword", cmds)
+        self.assertIn("craft:stone_shovel", cmds)
+
+        info_smelt = {
+            "inventory": {
+                0: {"type": "furnace", "quantity": 1},
+                1: {"type": "mutton", "quantity": 2},
+                2: {"type": "coal", "quantity": 1},
+                3: {"type": "iron_ore", "quantity": 1},
+            }
+        }
+        cmds_smelt = list_craftable_commands(info_smelt)
+        self.assertIn("smelt:cooked_mutton", cmds_smelt)
+        self.assertIn("smelt:iron_ingot", cmds_smelt)
+
+        # Execute smelt:cooked_mutton against _FakeSim
+        sim = _FakeSim()
+        ok, msg, _, _ = execute_fallback_command(sim, "smelt:cooked_mutton", {}, info_smelt)
+        self.assertTrue(ok)
+        self.assertIn("cooked_mutton", msg)
+        self.assertIn("/give @p minecraft:cooked_mutton 1", sim.env.cmds_executed)
+
+        # Plank planning note triggers when logs/planks are low without crafting_table
+        info_low_wood = {"inventory": {0: {"type": "oak_planks", "quantity": 4}}}
+        summary = format_craftable_summary(info_low_wood)
+        self.assertIn("do NOT craft sticks before having crafting_table", summary)
 
 
 if __name__ == "__main__":
