@@ -58,6 +58,18 @@ class HandoffSignal:
     details: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class EnvStepResult:
+    """Environment-agnostic result returned by ``EnvAdapter`` after one step."""
+
+    obs: Any
+    frame_rgb: np.ndarray
+    terminated: bool = False
+    truncated: bool = False
+    attack_active: bool = False
+    camera_delta_deg: tuple[float, float] = (0.0, 0.0)
+
+
 @runtime_checkable
 class ActionAgent(Protocol):
     """Protocol implemented by all swappable System 1 visuomotor backends."""
@@ -72,4 +84,91 @@ class ActionAgent(Protocol):
 
     def act(self, obs: Any) -> tuple[Any, PolicyContext]:
         """Compute one low-level action and auxiliary ``PolicyContext``."""
+        ...
+
+
+@runtime_checkable
+class EnvAdapter(Protocol):
+    """Simulator-agnostic environment boundary for the HiSTEVE harness.
+
+    Encapsulates simulator stepping, action masking, ego-centric reposition
+    primitives, deterministic tool execution, and telemetry extraction so the
+    orchestration loop can wrap MineStudio, MuJoCo, or Isaac Lab unchanged.
+    """
+
+    masked_counts: dict[str, int]
+
+    def reset(self) -> EnvStepResult:
+        """Reset the environment and return the initial observation/frame."""
+        ...
+
+    def step_agent_action(
+        self,
+        agent_action: Any,
+        mask_profile: str,
+        mask_enabled: bool = True,
+        max_cam_deg: float = 0.0,
+        agent: Any | None = None,
+    ) -> EnvStepResult:
+        """Convert, clip, mask, and execute one System 1 policy action."""
+        ...
+
+    def step_noop(self, agent: Any | None = None) -> EnvStepResult:
+        """Execute one no-op step (e.g. while holding still during S2 replan)."""
+        ...
+
+    def step_ego_primitive(
+        self,
+        subtask_id: str,
+        mask_profile: str = "navigation",
+        mask_enabled: bool = True,
+        agent: Any | None = None,
+    ) -> EnvStepResult:
+        """Execute one tick of an ego-centric reposition/home primitive."""
+        ...
+
+    def step_scan_explore(
+        self,
+        elapsed_ticks: int,
+        mask_profile: str = "navigation",
+        mask_enabled: bool = True,
+        agent: Any | None = None,
+    ) -> EnvStepResult:
+        """Execute one tick of deterministic active-perception scanning."""
+        ...
+
+    def execute_tool(self, command: str) -> tuple[bool, str]:
+        """Execute a deterministic fallback tool (crafting, equip, gripper macro)."""
+        ...
+
+    def list_available_tools(self) -> list[str]:
+        """Return currently satisfiable deterministic tool commands."""
+        ...
+
+    def current_frame(self) -> np.ndarray:
+        """Return the latest contiguous uint8 RGB frame."""
+        ...
+
+    def current_obs(self) -> Any:
+        """Return the latest policy observation object."""
+        ...
+
+    def camera_pose(self) -> Any | None:
+        """Return the current ``CameraPose`` or ``None`` if unavailable."""
+        ...
+
+    def position_xyz(self) -> tuple[float, float, float] | None:
+        """Return current world ``(x, y, z)`` position or ``None``."""
+        ...
+
+    def inventory_counts(self) -> dict[str, int]:
+        """Return ground-truth item counts."""
+        ...
+
+    def inventory_summary(self) -> str:
+        """Return a concise human/VLM-readable inventory summary."""
+        ...
+
+    def close(self) -> None:
+        """Release underlying simulator resources."""
         ...

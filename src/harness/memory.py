@@ -3,10 +3,52 @@
 from __future__ import annotations
 
 import collections
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from PIL import Image
+
+from .geometry import CameraPose
+
+
+def make_landmark_thumb(frame_rgb: np.ndarray | None, size: tuple[int, int] = (128, 72)) -> np.ndarray | None:
+    """Create a lightweight RGB thumbnail for a remembered landmark."""
+    if frame_rgb is None or frame_rgb.ndim != 3:
+        return None
+    img = Image.fromarray(np.asarray(frame_rgb, dtype=np.uint8))
+    return np.asarray(img.resize(size, Image.BILINEAR), dtype=np.uint8)
+
+
+def relative_bearing_deg(
+    src_pose: CameraPose,
+    target_xyz: tuple[float, float, float],
+) -> tuple[float, float]:
+    """Return ``(horiz_dist_m, bearing_deg)`` from ``src_pose`` to ``target_xyz``.
+
+    Bearing uses the same camera convention as ``geometry.py``:
+    ``0 deg`` = straight ahead, ``+90 deg`` = right, ``-90 deg`` = left, ``+/-180 deg`` = behind.
+    """
+    dx = float(target_xyz[0]) - float(src_pose.x)
+    dz = float(target_xyz[2]) - float(src_pose.z)
+    dist = math.hypot(dx, dz)
+    if dist < 1e-4:
+        return 0.0, 0.0
+    cos_y = math.cos(-math.radians(src_pose.yaw))
+    sin_y = math.sin(-math.radians(src_pose.yaw))
+    x1 = cos_y * dx - sin_y * dz
+    z1 = sin_y * dx + cos_y * dz
+    bearing = math.degrees(math.atan2(-x1, z1))
+    return dist, bearing
+
+
+def _bearing_label(bearing_deg: float) -> str:
+    if abs(bearing_deg) <= 20.0:
+        return "ahead"
+    if abs(bearing_deg) >= 150.0:
+        return "behind"
+    return "right" if bearing_deg > 0 else "left"
 
 
 @dataclass
@@ -44,14 +86,16 @@ class LandmarkSnapshot:
     note: str = ""
     image_thumb: np.ndarray | None = None
 
-    def to_line(self) -> str:
-        pos_str = (
-            f"({self.position_xyz[0]:.1f}, {self.position_xyz[1]:.1f}, {self.position_xyz[2]:.1f})"
-            if self.position_xyz is not None
-            else "(unknown pos)"
-        )
+    def to_line(self, current_pose: CameraPose | None = None) -> str:
+        if self.position_xyz is not None and current_pose is not None:
+            dist, bearing = relative_bearing_deg(current_pose, self.position_xyz)
+            loc_str = f"dist={dist:.1f}m, bearing={bearing:+.0f}deg ({_bearing_label(bearing)})"
+        elif self.position_xyz is not None:
+            loc_str = f"({self.position_xyz[0]:.1f}, {self.position_xyz[1]:.1f}, {self.position_xyz[2]:.1f})"
+        else:
+            loc_str = "(unknown pos)"
         suffix = f" — {self.note}" if self.note else ""
-        return f"tick {self.tick}: {self.label} @ {pos_str}{suffix}"
+        return f"tick {self.tick}: {self.label} @ {loc_str}{suffix}"
 
 
 class StructuredMemory:
@@ -92,8 +136,19 @@ class StructuredMemory:
             return
         self.landmarks.append(landmark)
 
-    def format_for_planner(self) -> str:
-        """Render concise working state, recent subtasks, and landmarks for System 2."""
+    def recent_landmark_thumbs(self, max_items: int = 2) -> list[tuple[str, np.ndarray]]:
+        """Return up to ``max_items`` most recent ``(label, rgb_thumb)`` pairs."""
+        thumbs: list[tuple[str, np.ndarray]] = []
+        for lm in reversed(self.landmarks):
+            if lm.image_thumb is not None:
+                thumbs.append((lm.label, lm.image_thumb))
+                if len(thumbs) >= max_items:
+                    break
+        thumbs.reverse()
+        return thumbs
+
+    def format_for_planner(self, current_pose: CameraPose | None = None) -> str:
+        """Render concise working state, recent subtasks, and ego-relative landmarks for System 2."""
         lines: list[str] = []
         ws = self.working_state
         pos = ws.get("position_xyz")
@@ -118,6 +173,6 @@ class StructuredMemory:
         if self.landmarks:
             lines.append("Remembered landmarks:")
             for lm in self.landmarks:
-                lines.append(f"- {lm.to_line()}")
+                lines.append(f"- {lm.to_line(current_pose=current_pose)}")
 
         return "\n".join(lines)

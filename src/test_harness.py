@@ -16,11 +16,18 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from adapters.minestudio_adapter import MineStudioAdapter  # noqa: E402
 from agents.masking import generate_goal_mask, resize_mask, resize_rgb  # noqa: E402
 from harness.detector import DetectorConfig, StateDetector, StepObservation  # noqa: E402
 from harness.geometry import CameraPose, reproject_norm_point  # noqa: E402
-from harness.interfaces import ActionAgent, GoalSpec, HandoffSignal, PolicyContext  # noqa: E402
-from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord  # noqa: E402
+from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, HandoffSignal, PolicyContext  # noqa: E402
+from harness.memory import (  # noqa: E402
+    LandmarkSnapshot,
+    StructuredMemory,
+    SubtaskRecord,
+    make_landmark_thumb,
+    relative_bearing_deg,
+)
 from harness.subtasks import (  # noqa: E402
     INTERACTION_TYPE_TO_ID,
     SUBTASK_CATALOG,
@@ -147,6 +154,27 @@ class TestMemory(unittest.TestCase):
         self.assertIn("oak_log:+2", text)
         self.assertIn("birch_tree", text)
 
+    def test_landmark_relative_bearing_and_thumbs(self) -> None:
+        pose = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+        # With yaw=0 in Minecraft/geometry.py, +Z is ahead, -X is right, +X is left
+        dist_ahead, bear_ahead = relative_bearing_deg(pose, (0.0, 64.0, 10.0))
+        self.assertAlmostEqual(dist_ahead, 10.0, places=2)
+        self.assertAlmostEqual(bear_ahead, 0.0, places=1)
+
+        dist_right, bear_right = relative_bearing_deg(pose, (-10.0, 64.0, 0.0))
+        self.assertAlmostEqual(dist_right, 10.0, places=2)
+        self.assertAlmostEqual(bear_right, 90.0, places=1)
+
+        mem = StructuredMemory()
+        thumb = make_landmark_thumb(np.zeros((360, 640, 3), dtype=np.uint8))
+        self.assertIsNotNone(thumb)
+        self.assertEqual(thumb.shape, (72, 128, 3))
+        mem.add_landmark(LandmarkSnapshot(tick=10, label="oak_tree", position_xyz=(-10.0, 64.0, 0.0), image_thumb=thumb))
+        text = mem.format_for_planner(current_pose=pose)
+        self.assertIn("dist=10.0m", text)
+        self.assertIn("bearing=+90deg (right)", text)
+        self.assertEqual(len(mem.recent_landmark_thumbs()), 1)
+
 
 class TestStateDetector(unittest.TestCase):
     def test_inventory_gain_triggers_completion(self) -> None:
@@ -230,6 +258,126 @@ class TestStateDetector(unittest.TestCase):
                 break
         self.assertIsNotNone(triggered)
         self.assertEqual(triggered.reason, "visibility_drop")
+
+    def test_value_drop_and_policy_summary_trend(self) -> None:
+        cfg = DetectorConfig(val_drop_delta=0.6, val_drop_sustain_ticks=10, min_ticks_before_failure=10)
+        det = StateDetector(cfg)
+        det.reset_subtask(
+            tick=0,
+            subtask_id="acquire_resource",
+            budget_ticks=200,
+            initial_inventory={},
+            has_target_mask=True,
+        )
+        triggered = None
+        for t in range(30):
+            val = 0.8 if t < 10 else -0.2
+            sig = det.update(
+                StepObservation(
+                    tick=t,
+                    inventory_counts={},
+                    policy_ctx=PolicyContext(value=val, visibility=0.8),
+                )
+            )
+            if sig.should_handoff:
+                triggered = sig
+                break
+        self.assertIsNotNone(triggered)
+        self.assertEqual(triggered.reason, "value_drop")
+        trend = det.value_trend()
+        self.assertIsNotNone(trend)
+        self.assertLess(trend, -0.5)
+        summary = det.format_policy_summary(PolicyContext(value=-0.2, visibility=0.8))
+        self.assertIn("trend", summary)
+        self.assertIn("peak 0.80", summary)
+
+
+class _FakeActionSpace:
+    def no_op(self) -> dict:
+        return {
+            "forward": 0,
+            "back": 0,
+            "attack": 0,
+            "use": 0,
+            "inventory": 0,
+            "drop": 0,
+            "camera": np.array([0.0, 0.0], dtype=np.float32),
+            **{f"hotbar.{i}": 0 for i in range(1, 10)},
+        }
+
+
+class _FakeEnv:
+    def __init__(self) -> None:
+        self.action_space = _FakeActionSpace()
+        self.last_action: dict | None = None
+
+    def step(self, action: dict):
+        self.last_action = dict(action)
+        frame = np.zeros((224, 224, 3), dtype=np.uint8)
+        info = {
+            "pov": frame,
+            "player_pos": {"x": 1.0, "y": 64.0, "z": 2.0, "pitch": 10.0, "yaw": -20.0},
+            "inventory": {0: {"type": "oak_log", "quantity": 2}},
+        }
+        return {"image": frame}, 0.0, False, info
+
+
+class _FakeSim:
+    def __init__(self) -> None:
+        self.env = _FakeEnv()
+        self.closed = False
+
+    def reset(self):
+        frame = np.zeros((224, 224, 3), dtype=np.uint8)
+        info = {
+            "pov": frame,
+            "player_pos": {"x": 0.0, "y": 64.0, "z": 0.0, "pitch": 0.0, "yaw": 0.0},
+            "inventory": {},
+        }
+        return {"image": frame}, info
+
+    def _wrap_obs_info(self, raw_obs, raw_info):
+        return raw_obs, raw_info
+
+    def agent_action_to_env_action(self, action: dict) -> dict:
+        out = self.env.action_space.no_op()
+        out.update(action)
+        return out
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestEnvAdapter(unittest.TestCase):
+    def test_minestudio_adapter_protocol_and_masking(self) -> None:
+        sim = _FakeSim()
+        adapter = MineStudioAdapter(sim=sim)
+        self.assertIsInstance(adapter, EnvAdapter)
+
+        init_res = adapter.reset()
+        self.assertEqual(init_res.frame_rgb.shape, (224, 224, 3))
+
+        res = adapter.step_agent_action(
+            {"attack": 1, "use": 1, "hotbar.3": 1, "camera": np.array([25.0, -30.0], dtype=np.float32)},
+            mask_profile="gathering",
+            mask_enabled=True,
+            max_cam_deg=12.0,
+        )
+        self.assertTrue(res.attack_active)
+        self.assertEqual(res.camera_delta_deg, (12.0, -12.0))
+        self.assertEqual(sim.env.last_action["use"], 0)
+        self.assertEqual(sim.env.last_action["hotbar.3"], 0)
+        self.assertEqual(adapter.masked_counts["use"], 1)
+        self.assertEqual(adapter.masked_counts["hotbar"], 1)
+        self.assertEqual(adapter.inventory_counts(), {"oak_log": 2})
+        self.assertIn("craft:planks", adapter.list_available_tools())
+
+        ego_res = adapter.step_ego_primitive("back_up")
+        self.assertFalse(ego_res.terminated)
+        self.assertEqual(sim.env.last_action["back"], 1)
+
+        adapter.close()
+        self.assertTrue(sim.closed)
 
 
 class TestGeometry3D(unittest.TestCase):

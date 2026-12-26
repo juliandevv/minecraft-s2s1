@@ -39,11 +39,13 @@ crafting_memory = true         # Design 1: feed tool OK/FAIL into StructuredMemo
 rich_s2 = true                 # Design 1: 3-frame temporal history + proprioception (pitch/yaw/y/disp)
 
 [detector]
-# Minimal policy-coupled handoffs (inventory_gain, budget_expired, visibility_drop/lost)
+# Contract-driven policy-coupled handoffs (inventory_gain, budget_expired, visibility_drop/lost, value_drop)
 vis_low_threshold = 0.15
 vis_low_ticks = 50             # 2.5s sustained low visibility
 vis_drop_delta = 0.45
 vis_drop_sustain_ticks = 12
+val_drop_delta = 0.75          # sustained critic collapse trigger (when contract watches value_stagnation)
+val_drop_sustain_ticks = 30
 cooldown_ticks = 40
 min_ticks_before_failure = 40
 min_inv_gain_for_handoff = 3   # let S1 harvest a 2-3 block cluster before interrupting; visibility_drop wakes S2 early if cluster empties

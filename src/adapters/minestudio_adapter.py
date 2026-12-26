@@ -1,0 +1,251 @@
+"""MineStudio implementation of the environment-agnostic ``EnvAdapter`` protocol.
+
+Encapsulates all Minecraft / MineStudio simulator calls, camera/pose extraction,
+action masking, ego-centric reposition primitives, and deterministic crafting/equip
+tools so ``run_agent.py`` stays simulator-agnostic.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from harness.geometry import CameraPose
+from harness.interfaces import EnvStepResult
+from tools import (
+    execute_fallback_command,
+    inventory_counts as _mc_inventory_counts,
+    list_craftable_commands,
+    summarize_inventory as _mc_summarize_inventory,
+)
+
+
+def extract_player_pos(info: dict[str, Any]) -> tuple[float, float, float] | None:
+    pos = info.get("player_pos")
+    if not isinstance(pos, dict):
+        return None
+    try:
+        return (float(pos["x"]), float(pos["y"]), float(pos["z"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def extract_camera_pose(info: dict[str, Any]) -> CameraPose | None:
+    pos = info.get("player_pos")
+    if not isinstance(pos, dict):
+        return None
+    try:
+        return CameraPose(
+            x=float(pos["x"]),
+            y=float(pos["y"]),
+            z=float(pos["z"]),
+            pitch=float(pos.get("pitch", 0.0)),
+            yaw=float(pos.get("yaw", 0.0)),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def execute_ego_primitive_action(
+    sim: Any,
+    subtask_id: str,
+    cur_pose: CameraPose | None,
+) -> dict[str, Any]:
+    """Generate one tick of an ego-centric reposition/escape ('home') primitive."""
+    env_action = sim.env.action_space.no_op()
+    cur_pitch = cur_pose.pitch if cur_pose is not None else 0.0
+
+    def _pitch_step(target_pitch: float, max_step: float = 6.0) -> float:
+        err = target_pitch - cur_pitch
+        return float(max(-max_step, min(max_step, err * 0.45)))
+
+    if subtask_id == "back_up":
+        env_action["back"] = 1
+        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), 0.0], dtype=np.float32)
+    elif subtask_id == "turn_left":
+        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), -4.5], dtype=np.float32)
+    elif subtask_id == "turn_right":
+        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), 4.5], dtype=np.float32)
+    elif subtask_id == "level_pitch":
+        env_action["camera"] = np.array([_pitch_step(0.0, 6.0), 0.0], dtype=np.float32)
+    elif subtask_id == "look_down":
+        env_action["camera"] = np.array([_pitch_step(55.0, 6.0), 0.0], dtype=np.float32)
+    return env_action
+
+
+def apply_minecraft_action_mask(
+    env_action: dict[str, Any],
+    profile: str,
+    masked_counts: dict[str, int],
+) -> dict[str, Any]:
+    """Translate abstract harness ``action_mask_profile`` to MineStudio env_action masks."""
+    if int(np.asarray(env_action.get("inventory", 0)).item()) != 0:
+        masked_counts["inventory"] += 1
+    env_action["inventory"] = 0
+
+    if int(np.asarray(env_action.get("drop", 0)).item()) != 0:
+        masked_counts["drop"] += 1
+    env_action["drop"] = 0
+
+    for s_i in range(1, 10):
+        if int(np.asarray(env_action.get(f"hotbar.{s_i}", 0)).item()) != 0:
+            masked_counts["hotbar"] += 1
+        env_action[f"hotbar.{s_i}"] = 0
+
+    if profile in ("gathering", "navigation", "combat"):
+        if int(np.asarray(env_action.get("use", 0)).item()) != 0:
+            masked_counts["use"] += 1
+        env_action["use"] = 0
+    return env_action
+
+
+def _extract_cam_delta(env_action: dict[str, Any]) -> tuple[float, float]:
+    if "camera" not in env_action:
+        return (0.0, 0.0)
+    cam_arr = np.asarray(env_action["camera"], dtype=np.float32).reshape(-1)
+    if cam_arr.size < 2:
+        return (0.0, 0.0)
+    return (float(cam_arr[0]), float(cam_arr[1]))
+
+
+class MineStudioAdapter:
+    """``EnvAdapter`` wrapping ``minestudio.simulator.MinecraftSim``."""
+
+    def __init__(
+        self,
+        obs_size: tuple[int, int] = (224, 224),
+        render_size: tuple[int, int] = (640, 360),
+        seed: int = 0,
+        biome: str = "forest",
+        sim: Any | None = None,
+    ) -> None:
+        self.obs_size = (int(obs_size[0]), int(obs_size[1]))
+        self.render_size = (int(render_size[0]), int(render_size[1]))
+        self.seed = int(seed)
+        self.biome = str(biome)
+        self.masked_counts: dict[str, int] = {"use": 0, "hotbar": 0, "inventory": 0, "drop": 0}
+
+        if sim is not None:
+            self.sim = sim
+        else:
+            from minestudio.simulator import MinecraftSim
+            from minestudio.simulator.entry import check_engine
+
+            check_engine(skip_confirmation=True)
+            self.sim = MinecraftSim(
+                action_type="agent",
+                obs_size=self.obs_size,
+                render_size=self.render_size,
+                seed=self.seed,
+                preferred_spawn_biome=self.biome,
+            )
+
+        self._obs: dict[str, Any] = {}
+        self._info: dict[str, Any] = {}
+
+    def _frame_from_state(self) -> np.ndarray:
+        raw = self._info.get("pov")
+        if raw is None:
+            raw = self._obs["image"]
+        return np.ascontiguousarray(raw, dtype=np.uint8)
+
+    def reset(self) -> EnvStepResult:
+        self.masked_counts = {"use": 0, "hotbar": 0, "inventory": 0, "drop": 0}
+        self._obs, self._info = self.sim.reset()
+        return EnvStepResult(obs=self._obs, frame_rgb=self._frame_from_state())
+
+    def _execute_env_action(
+        self,
+        env_action: dict[str, Any],
+        mask_profile: str,
+        mask_enabled: bool,
+        agent: Any | None,
+    ) -> EnvStepResult:
+        cam_delta = _extract_cam_delta(env_action)
+        if mask_enabled:
+            env_action = apply_minecraft_action_mask(env_action, mask_profile, self.masked_counts)
+        attack_active = int(np.asarray(env_action.get("attack", 0)).item()) != 0
+        if agent is not None and hasattr(agent, "record_env_action"):
+            agent.record_env_action(env_action)
+
+        raw_obs, _reward, done, raw_info = self.sim.env.step(env_action)
+        self._obs, self._info = self.sim._wrap_obs_info(raw_obs, raw_info)
+        return EnvStepResult(
+            obs=self._obs,
+            frame_rgb=self._frame_from_state(),
+            terminated=bool(done),
+            truncated=False,
+            attack_active=attack_active,
+            camera_delta_deg=cam_delta,
+        )
+
+    def step_agent_action(
+        self,
+        agent_action: Any,
+        mask_profile: str,
+        mask_enabled: bool = True,
+        max_cam_deg: float = 0.0,
+        agent: Any | None = None,
+    ) -> EnvStepResult:
+        env_action = self.sim.agent_action_to_env_action(agent_action)
+        if max_cam_deg > 0.0 and "camera" in env_action:
+            cam = np.asarray(env_action["camera"], dtype=np.float32)
+            env_action["camera"] = np.clip(cam, -max_cam_deg, max_cam_deg)
+        return self._execute_env_action(env_action, mask_profile, mask_enabled, agent)
+
+    def step_noop(self, agent: Any | None = None) -> EnvStepResult:
+        env_action = self.sim.env.action_space.no_op()
+        return self._execute_env_action(env_action, "navigation", False, agent)
+
+    def step_ego_primitive(
+        self,
+        subtask_id: str,
+        mask_profile: str = "navigation",
+        mask_enabled: bool = True,
+        agent: Any | None = None,
+    ) -> EnvStepResult:
+        env_action = execute_ego_primitive_action(self.sim, subtask_id, self.camera_pose())
+        return self._execute_env_action(env_action, mask_profile, mask_enabled, agent)
+
+    def step_scan_explore(
+        self,
+        elapsed_ticks: int,
+        mask_profile: str = "navigation",
+        mask_enabled: bool = True,
+        agent: Any | None = None,
+    ) -> EnvStepResult:
+        env_action = self.sim.env.action_space.no_op()
+        # Smooth active-perception scan: gentle yaw pan + forward step (4 deg/tick = 80 deg/s)
+        env_action["camera"] = np.array([0.0, 4.0], dtype=np.float32)
+        if elapsed_ticks % 40 >= 22:
+            env_action["forward"] = 1
+        return self._execute_env_action(env_action, mask_profile, mask_enabled, agent)
+
+    def execute_tool(self, command: str) -> tuple[bool, str]:
+        ok, msg, self._obs, self._info = execute_fallback_command(self.sim, command, self._obs, self._info)
+        return ok, msg
+
+    def list_available_tools(self) -> list[str]:
+        return list_craftable_commands(self._info)
+
+    def current_frame(self) -> np.ndarray:
+        return self._frame_from_state()
+
+    def current_obs(self) -> Any:
+        return self._obs
+
+    def camera_pose(self) -> CameraPose | None:
+        return extract_camera_pose(self._info)
+
+    def position_xyz(self) -> tuple[float, float, float] | None:
+        return extract_player_pos(self._info)
+
+    def inventory_counts(self) -> dict[str, int]:
+        return dict(_mc_inventory_counts(self._info))
+
+    def inventory_summary(self) -> str:
+        return _mc_summarize_inventory(self._info)
+
+    def close(self) -> None:
+        self.sim.close()

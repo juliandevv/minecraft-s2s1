@@ -380,7 +380,8 @@ class SpatialSystem2Orchestrator:
         has_history_frames: bool = False,
     ) -> str:
         catalog_lines = [
-            f'- "{sid}" (interaction_type="{spec.interaction_type}", default_ticks={spec.default_budget_ticks}): {spec.description}'
+            f'- "{sid}" (interaction_type="{spec.interaction_type}", default_ticks={spec.default_budget_ticks}, '
+            f'done_when="{spec.completion_criterion}"): {spec.description}'
             for sid, spec in self.subtask_catalog.items()
         ]
         catalog_str = "\n".join(catalog_lines)

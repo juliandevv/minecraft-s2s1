@@ -28,15 +28,15 @@ import numpy as np
 import torch
 import urllib3.util.connection as urllib3_cn
 
+from adapters import MineStudioAdapter
 from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
 from harness.detector import DetectorConfig, StateDetector, StepObservation
 from harness.geometry import CameraPose, reproject_norm_point
-from harness.interfaces import ActionAgent, GoalSpec, PolicyContext
-from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord
+from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, PolicyContext
+from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord, make_landmark_thumb
 from harness.subtasks import SUBTASK_CATALOG, get_subtask
 from system2 import SpatialSystem2Decision, SpatialSystem2Orchestrator
-from tools import execute_fallback_command, inventory_counts, list_craftable_commands, summarize_inventory
 
 try:
     import tomllib
@@ -76,85 +76,6 @@ def load_config(path: Path) -> dict[str, Any]:
         return tomllib.load(f)
 
 
-def extract_player_pos(info: dict[str, Any]) -> tuple[float, float, float] | None:
-    pos = info.get("player_pos")
-    if not isinstance(pos, dict):
-        return None
-    try:
-        return (float(pos["x"]), float(pos["y"]), float(pos["z"]))
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def extract_camera_pose(info: dict[str, Any]) -> CameraPose | None:
-    pos = info.get("player_pos")
-    if not isinstance(pos, dict):
-        return None
-    try:
-        return CameraPose(
-            x=float(pos["x"]),
-            y=float(pos["y"]),
-            z=float(pos["z"]),
-            pitch=float(pos.get("pitch", 0.0)),
-            yaw=float(pos.get("yaw", 0.0)),
-        )
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def execute_ego_primitive_action(
-    sim: Any,
-    subtask_id: str,
-    cur_pose: CameraPose | None,
-) -> dict[str, Any]:
-    """Generate one tick of an ego-centric reposition/escape ('home') primitive."""
-    env_action = sim.env.action_space.no_op()
-    cur_pitch = cur_pose.pitch if cur_pose is not None else 0.0
-
-    def _pitch_step(target_pitch: float, max_step: float = 6.0) -> float:
-        err = target_pitch - cur_pitch
-        return float(max(-max_step, min(max_step, err * 0.45)))
-
-    if subtask_id == "back_up":
-        env_action["back"] = 1
-        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), 0.0], dtype=np.float32)
-    elif subtask_id == "turn_left":
-        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), -4.5], dtype=np.float32)
-    elif subtask_id == "turn_right":
-        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), 4.5], dtype=np.float32)
-    elif subtask_id == "level_pitch":
-        env_action["camera"] = np.array([_pitch_step(0.0, 6.0), 0.0], dtype=np.float32)
-    elif subtask_id == "look_down":
-        env_action["camera"] = np.array([_pitch_step(55.0, 6.0), 0.0], dtype=np.float32)
-    return env_action
-
-
-def apply_minecraft_action_mask(
-    env_action: dict[str, Any],
-    profile: str,
-    masked_counts: dict[str, int],
-) -> dict[str, Any]:
-    """Translate abstract harness action_mask_profile to MineStudio env_action masks."""
-    if int(np.asarray(env_action.get("inventory", 0)).item()) != 0:
-        masked_counts["inventory"] += 1
-    env_action["inventory"] = 0
-
-    if int(np.asarray(env_action.get("drop", 0)).item()) != 0:
-        masked_counts["drop"] += 1
-    env_action["drop"] = 0
-
-    for s_i in range(1, 10):
-        if int(np.asarray(env_action.get(f"hotbar.{s_i}", 0)).item()) != 0:
-            masked_counts["hotbar"] += 1
-        env_action[f"hotbar.{s_i}"] = 0
-
-    if profile in ("gathering", "navigation", "combat"):
-        if int(np.asarray(env_action.get("use", 0)).item()) != 0:
-            masked_counts["use"] += 1
-        env_action["use"] = 0
-    return env_action
-
-
 class HarnessBridge:
     """Thread-safe bridge between the 20 Hz System 1 loop and async System 2 worker."""
 
@@ -187,6 +108,7 @@ class HarnessBridge:
         pose: CameraPose | None = None,
         craftable_text: str = "",
         proprioception_text: str = "",
+        policy_summary: str = "",
     ) -> None:
         with self.lock:
             self.current_tick = tick
@@ -199,7 +121,9 @@ class HarnessBridge:
             self.latest_inv_summary = inv_summary
             self.latest_craftable = craftable_text
             self.latest_proprioception = proprioception_text
-            if policy_ctx is not None and (policy_ctx.value is not None or policy_ctx.visibility is not None):
+            if policy_summary:
+                self.latest_policy_summary = policy_summary
+            elif policy_ctx is not None and (policy_ctx.value is not None or policy_ctx.visibility is not None):
                 v_str = f"{policy_ctx.value:.3f}" if policy_ctx.value is not None else "n/a"
                 vis_str = f"{policy_ctx.visibility:.3f}" if policy_ctx.visibility is not None else "n/a"
                 self.latest_policy_summary = f"vpred={v_str}, target_visibility={vis_str}"
@@ -229,7 +153,7 @@ class HarnessBridge:
                 self.latest_inv_summary,
                 self.latest_craftable,
                 self.latest_proprioception,
-                self.memory.format_for_planner(),
+                self.memory.format_for_planner(current_pose=pose),
                 reason,
                 max(0, self.current_tick - self.subtask_start_tick),
                 self.latest_policy_summary,
@@ -451,10 +375,6 @@ def main() -> None:
     video_path = args.out_dir / f"run_{run_stamp}.mp4"
     events_path = args.out_dir / f"run_{run_stamp}_events.jsonl"
 
-    from minestudio.simulator import MinecraftSim
-    from minestudio.simulator.entry import check_engine
-
-    check_engine(skip_confirmation=True)
     torch.cuda.reset_peak_memory_stats()
     backend_name, agent = build_agent(
         cfg,
@@ -473,17 +393,16 @@ def main() -> None:
         flush=True,
     )
 
-    sim = MinecraftSim(
-        action_type="agent",
+    env: EnvAdapter = MineStudioAdapter(
         obs_size=obs_size,
         render_size=render_size,
         seed=args.seed,
-        preferred_spawn_biome=args.biome,
+        biome=args.biome,
     )
-    obs, info = sim.reset()
+    init_step = env.reset()
     agent.reset()
 
-    first_frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
+    first_frame = init_step.frame_rgb
     # Seed System 1 with an initial forward-horizon approach waypoint so tick 0..N is never a blank mask
     agent.set_goal(
         GoalSpec(
@@ -510,12 +429,12 @@ def main() -> None:
         max_records=int(s2_cfg.get("max_records", 8)),
         max_landmarks=int(s2_cfg.get("max_landmarks", 6)),
     )
-    start_pos = extract_player_pos(info)
+    start_pos = env.position_xyz()
     memory.update_working_state(
         goal=args.goal,
         active_subtask="explore_for",
         active_target="",
-        inventory_summary=summarize_inventory(info),
+        inventory_summary=env.inventory_summary(),
         position_xyz=start_pos,
     )
 
@@ -525,6 +444,8 @@ def main() -> None:
             vis_low_ticks=int(det_cfg_raw.get("vis_low_ticks", 50)),
             vis_drop_delta=float(det_cfg_raw.get("vis_drop_delta", 0.45)),
             vis_drop_sustain_ticks=int(det_cfg_raw.get("vis_drop_sustain_ticks", 12)),
+            val_drop_delta=float(det_cfg_raw.get("val_drop_delta", 0.75)),
+            val_drop_sustain_ticks=int(det_cfg_raw.get("val_drop_sustain_ticks", 30)),
             cooldown_ticks=int(det_cfg_raw.get("cooldown_ticks", 40)),
             min_ticks_before_failure=int(det_cfg_raw.get("min_ticks_before_failure", 40)),
             min_inv_gain_for_handoff=int(det_cfg_raw.get("min_inv_gain_for_handoff", 1)),
@@ -534,8 +455,9 @@ def main() -> None:
         tick=0,
         subtask_id="explore_for",
         budget_ticks=SUBTASK_CATALOG["explore_for"].default_budget_ticks,
-        initial_inventory=dict(inventory_counts(info)),
+        initial_inventory=env.inventory_counts(),
         has_target_mask=False,
+        subtask_spec=SUBTASK_CATALOG["explore_for"],
     )
 
     bridge = HarnessBridge(memory=memory)
@@ -547,25 +469,26 @@ def main() -> None:
         "s2_model": s2_cfg["model"],
         "obs_size": list(obs_size),
     })
+
     def _format_proprio(pose: CameraPose | None, disp_m: float) -> str:
         if pose is None:
             return ""
         pitch_desc = "looking up" if pose.pitch < -25 else ("looking down" if pose.pitch > 25 else "level")
         return f"pitch={pose.pitch:+.0f}deg ({pitch_desc}), yaw={pose.yaw:+.0f}deg, y={pose.y:.1f}, disp_subtask={disp_m:.1f}m"
 
-    def _format_craftable(inf: dict[str, Any]) -> str:
+    def _format_craftable() -> str:
         if not crafting_memory:
             return ""
-        cmds = list_craftable_commands(inf)
+        cmds = env.list_available_tools()
         return ", ".join(cmds) if cmds else "(none)"
 
-    first_pose = extract_camera_pose(info)
+    first_pose = env.camera_pose()
     bridge.update_snapshot(
         0,
         first_frame,
-        summarize_inventory(info),
+        env.inventory_summary(),
         pose=first_pose,
-        craftable_text=_format_craftable(info),
+        craftable_text=_format_craftable(),
         proprioception_text=_format_proprio(first_pose, 0.0),
     )
 
@@ -582,7 +505,7 @@ def main() -> None:
     active_target_label = ""
     active_interaction = "none"
     subtask_start_tick = 0
-    subtask_start_inv = dict(inventory_counts(info))
+    subtask_start_inv = env.inventory_counts()
     last_handoff_reason = "init"
 
     tick_dts: list[float] = []
@@ -603,7 +526,6 @@ def main() -> None:
     subtask_switches = 0
     tool_calls = 0
     handoff_counts: dict[str, int] = {}
-    masked_counts = {"use": 0, "hotbar": 0, "inventory": 0, "drop": 0}
     vis_samples: list[float] = []
     val_samples: list[float] = []
     pointing_calls = 0
@@ -615,7 +537,7 @@ def main() -> None:
         for tick in range(args.ticks):
             t0 = time.perf_counter()
 
-            frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
+            frame = env.current_frame()
             t_vid0 = time.perf_counter()
             if stream is not None and container is not None:
                 av_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
@@ -624,10 +546,10 @@ def main() -> None:
             t_vid1 = time.perf_counter()
             stage_video_ms.append((t_vid1 - t_vid0) * 1e3)
 
-            cur_inv_counts = dict(inventory_counts(info))
-            cur_inv_summary = summarize_inventory(info)
-            cur_pose = extract_camera_pose(info)
-            cur_pos = (cur_pose.x, cur_pose.y, cur_pose.z) if cur_pose is not None else extract_player_pos(info)
+            cur_inv_counts = env.inventory_counts()
+            cur_inv_summary = env.inventory_summary()
+            cur_pose = env.camera_pose()
+            cur_pos = (cur_pose.x, cur_pose.y, cur_pose.z) if cur_pose is not None else env.position_xyz()
             if cur_pos is not None and last_pos is not None:
                 step_d = float(np.hypot(cur_pos[0] - last_pos[0], cur_pos[2] - last_pos[2]))
                 if step_d < 5.0:  # ignore teleports
@@ -643,21 +565,18 @@ def main() -> None:
                 if dec.target_point_yx is not None or dec.target_bbox_yxyx is not None:
                     pointing_calls += 1
 
-                with bridge.lock:
-                    memory.update_last_record_outcome(dec.prev_outcome)
-
                 if dec.fallback_command and not args.no_tools:
-                    ok, msg, obs, info = execute_fallback_command(sim, dec.fallback_command, obs, info)
+                    ok, msg = env.execute_tool(dec.fallback_command)
                     tool_calls += 1
-                    cur_inv_counts = dict(inventory_counts(info))
-                    cur_inv_summary = summarize_inventory(info)
+                    cur_inv_counts = env.inventory_counts()
+                    cur_inv_summary = env.inventory_summary()
                     with bridge.lock:
                         if crafting_memory:
                             memory.add_tool_result(tick, dec.fallback_command, ok, msg)
                         bridge.events.append({"tick": tick, "type": "tool", "cmd": dec.fallback_command, "ok": ok, "msg": msg})
                     print(f"[tool @ tick {tick}] {dec.fallback_command} -> ok={ok}: {msg}", flush=True)
 
-                # Close out previous subtask record
+                # Close out ONLY the just-finished subtask with S2's visual verification (fixes double-attribution bug)
                 inv_delta = {
                     k: cur_inv_counts.get(k, 0) - subtask_start_inv.get(k, 0)
                     for k in set(cur_inv_counts) | set(subtask_start_inv)
@@ -738,6 +657,7 @@ def main() -> None:
                     budget_ticks=subtask_budget,
                     initial_inventory=subtask_start_inv,
                     has_target_mask=has_mask,
+                    subtask_spec=spec,
                 )
                 with bridge.lock:
                     bridge.subtask_start_tick = tick
@@ -754,6 +674,7 @@ def main() -> None:
                                 label=dec.target_label,
                                 position_xyz=cur_pos,
                                 note=dec.observation[:80],
+                                image_thumb=make_landmark_thumb(eff_goal_frame),
                             )
                         )
                 mask_pct = round(float(getattr(agent, "last_mask_area_frac", 0.0)) * 100.0, 1)
@@ -774,61 +695,69 @@ def main() -> None:
                     flush=True,
                 )
 
-            # System 1 forward pass (or hold-still during handoff replan / ego-primitive / scan)
+            # System 1 forward pass + environment step via EnvAdapter
             t_s1_0 = time.perf_counter()
             active_spec = get_subtask(active_subtask_id)
+            profile = active_spec.action_mask_profile
             if waiting_for_handoff_replan and pause_on_replan and (tick - replan_wait_start_tick) < 90:
-                env_action = sim.env.action_space.no_op()
                 policy_ctx = PolicyContext()
                 paused_ticks += 1
+                t_s1_1 = time.perf_counter()
+                t_sim0 = t_s1_1
+                step_res = env.step_noop(agent=agent)
+                t_sim1 = time.perf_counter()
             elif ego_primitives and active_spec.is_ego_primitive:
-                env_action = execute_ego_primitive_action(sim, active_subtask_id, cur_pose)
                 policy_ctx = PolicyContext()
                 ego_ticks += 1
+                t_s1_1 = time.perf_counter()
+                t_sim0 = t_s1_1
+                step_res = env.step_ego_primitive(
+                    active_subtask_id,
+                    mask_profile=profile,
+                    mask_enabled=mask_enabled,
+                    agent=agent,
+                )
+                t_sim1 = time.perf_counter()
             elif scan_explore and active_subtask_id == "explore_for":
-                env_action = sim.env.action_space.no_op()
-                # Smooth active-perception scan: gentle yaw pan + forward step (4 deg/tick = 80 deg/s)
-                env_action["camera"] = np.array([0.0, 4.0], dtype=np.float32)
-                if (tick - subtask_start_tick) % 40 >= 22:
-                    env_action["forward"] = 1
                 policy_ctx = PolicyContext()
                 scan_ticks += 1
+                t_s1_1 = time.perf_counter()
+                t_sim0 = t_s1_1
+                step_res = env.step_scan_explore(
+                    tick - subtask_start_tick,
+                    mask_profile=profile,
+                    mask_enabled=mask_enabled,
+                    agent=agent,
+                )
+                t_sim1 = time.perf_counter()
             else:
-                action, policy_ctx = agent.act(obs)
-                env_action = sim.agent_action_to_env_action(action)
-                if max_cam_deg > 0.0 and "camera" in env_action:
-                    cam = np.asarray(env_action["camera"], dtype=np.float32)
-                    env_action["camera"] = np.clip(cam, -max_cam_deg, max_cam_deg)
-            t_s1_1 = time.perf_counter()
+                action, policy_ctx = agent.act(env.current_obs())
+                t_s1_1 = time.perf_counter()
+                t_sim0 = t_s1_1
+                step_res = env.step_agent_action(
+                    action,
+                    mask_profile=profile,
+                    mask_enabled=mask_enabled,
+                    max_cam_deg=max_cam_deg,
+                    agent=agent,
+                )
+                t_sim1 = time.perf_counter()
+
             stage_s1_ms.append((t_s1_1 - t_s1_0) * 1e3)
+            stage_sim_ms.append((t_sim1 - t_sim0) * 1e3)
             if policy_ctx.visibility is not None:
                 vis_samples.append(policy_ctx.visibility)
             if policy_ctx.value is not None:
                 val_samples.append(policy_ctx.value)
 
-            if "camera" in env_action:
-                cam_arr = np.asarray(env_action["camera"], dtype=np.float32).reshape(-1)
-                if cam_arr.size >= 2:
-                    dp, dy = abs(float(cam_arr[0])), abs(float(cam_arr[1]))
-                    cam_pitch_abs.append(dp)
-                    cam_yaw_abs.append(dy)
-                    if max(dp, dy) >= 20.0:
-                        cam_whips_ge20 += 1
+            dp, dy = abs(step_res.camera_delta_deg[0]), abs(step_res.camera_delta_deg[1])
+            cam_pitch_abs.append(dp)
+            cam_yaw_abs.append(dy)
+            if max(dp, dy) >= 20.0:
+                cam_whips_ge20 += 1
 
-            if mask_enabled:
-                profile = get_subtask(active_subtask_id).action_mask_profile
-                env_action = apply_minecraft_action_mask(env_action, profile, masked_counts)
-
-            attack_active = int(np.asarray(env_action.get("attack", 0)).item()) != 0
-            if hasattr(agent, "record_env_action"):
-                agent.record_env_action(env_action)
-
-            t_sim0 = time.perf_counter()
-            raw_obs, _reward, done, raw_info = sim.env.step(env_action)
-            obs, info = sim._wrap_obs_info(raw_obs, raw_info)
-            t_sim1 = time.perf_counter()
-            stage_sim_ms.append((t_sim1 - t_sim0) * 1e3)
-            terminated = bool(done)
+            attack_active = step_res.attack_active
+            terminated = step_res.terminated
 
             # Update snapshot for background S2 thread & log 4 Hz HUD state
             if tick % 5 == 0:
@@ -838,8 +767,9 @@ def main() -> None:
                     cur_inv_summary,
                     policy_ctx,
                     pose=cur_pose,
-                    craftable_text=_format_craftable(info),
+                    craftable_text=_format_craftable(),
                     proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                    policy_summary=detector.format_policy_summary(policy_ctx),
                 )
                 recent_w = tick_dts[-20:] if tick_dts else [0.05]
                 recent_hz = len(recent_w) / max(1e-6, sum(recent_w))
@@ -860,7 +790,7 @@ def main() -> None:
                         else None,
                     })
 
-            # Update StateDetector (skip while paused waiting for S2 so hold-still never causes false pose_stall)
+            # Update StateDetector (skip while paused waiting for S2 so hold-still never causes false handoffs)
             if not (waiting_for_handoff_replan and pause_on_replan):
                 sig = detector.update(
                     StepObservation(
@@ -882,8 +812,9 @@ def main() -> None:
                     cur_inv_summary,
                     policy_ctx,
                     pose=cur_pose,
-                    craftable_text=_format_craftable(info),
+                    craftable_text=_format_craftable(),
                     proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                    policy_summary=detector.format_policy_summary(policy_ctx),
                 )
                 bridge.request_replan(tick, sig.reason, sig.details)
                 if pause_on_replan:
@@ -923,7 +854,7 @@ def main() -> None:
             for packet in stream.encode():
                 container.mux(packet)
             container.close()
-        sim.close()
+        env.close()
 
     with events_path.open("w", encoding="utf-8") as f:
         for evt in bridge.events:
@@ -936,7 +867,7 @@ def main() -> None:
     peak_torch_mb = round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1)
     peak_smi_mb = max(peak_smi_mb, get_nvidia_smi_mem_mb() or 0)
 
-    end_pos = extract_player_pos(info)
+    end_pos = env.position_xyz()
     net_disp_m = (
         round(float(np.hypot(end_pos[0] - start_pos[0], end_pos[2] - start_pos[2])), 2)
         if (start_pos is not None and end_pos is not None)
@@ -979,7 +910,7 @@ def main() -> None:
         "pointing_calls": pointing_calls,
         "tool_calls": tool_calls,
         "handoff_triggers": handoff_counts,
-        "masked_counts": masked_counts,
+        "masked_counts": dict(env.masked_counts),
         "aux_heads": {
             "visibility_mean": round(float(np.mean(vis_samples)), 4) if vis_samples else None,
             "visibility_min": round(float(np.min(vis_samples)), 4) if vis_samples else None,
@@ -1018,7 +949,7 @@ def main() -> None:
             "net_xz_m": net_disp_m,
             "total_path_m": round(total_path_m, 2),
         },
-        "final_inventory": summarize_inventory(info),
+        "final_inventory": env.inventory_summary(),
         "s2_stats": s2.stats.summary(),
         "video_path": str(video_path),
         "events_path": str(events_path),
