@@ -152,6 +152,21 @@ class LocalTacticalS2:
         self.stats = LocalS2Stats()
         self._fallback_swivel_toggle = False
         self._schema = build_tactical_json_schema(list(self.subtask_catalog.keys()))
+        self._system_prompt = self._build_system_prompt()
+
+    def _build_system_prompt(self) -> str:
+        ids = ", ".join(self.subtask_catalog.keys())
+        return (
+            "You are a fast Minecraft tactical S2 controller. Output compact JSON only.\n"
+            f"Subtasks: {ids}.\n"
+            "Rules:\n"
+            "1. thought: <=8 words.\n"
+            "2. In mining range of target -> acquire_resource (not approach_target).\n"
+            "3. Digging down/mining stone & pitch<+30deg -> look_down (point_2d=null).\n"
+            "4. Stuck/occluded/no target -> back_up/turn_left/turn_right/level_pitch (point_2d=null).\n"
+            "5. Target subtasks -> native point_2d=[x,y] in 0..1000 (x=left->right, y=top->bottom).\n"
+            "6. needs_s3=true ONLY if directive satisfied, crafting/equip needed, or repeatedly blocked."
+        )
 
     def health_check(self, timeout_sec: float = 2.0) -> bool:
         """Return True if ``llama-server`` responds healthy."""
@@ -162,7 +177,7 @@ class LocalTacticalS2:
         except Exception:
             return False
 
-    def _build_prompt(
+    def _build_user_prompt(
         self,
         directive: str,
         target_hint: str,
@@ -173,34 +188,17 @@ class LocalTacticalS2:
         policy_summary: str,
         proprioception_text: str,
     ) -> str:
-        catalog_lines = [
-            f'- "{sid}": {spec.description}'
-            for sid, spec in self.subtask_catalog.items()
-        ]
-        catalog_str = "\n".join(catalog_lines)
-        hint_line = f"Target hint: {target_hint}\n" if target_hint else ""
-        proprio_line = f"Proprioception: {proprioception_text}\n" if proprioception_text else ""
-        policy_line = f"S1 telemetry: {policy_summary}\n" if policy_summary else ""
-        return (
-            f"You are the fast tactical System 2 controller for a Minecraft agent.\n"
-            f"Current S3 directive: {directive}\n"
-            f"{hint_line}"
-            f"Handoff trigger: {handoff_reason} (elapsed={ticks_on_subtask} ticks)\n"
-            f"Inventory: {inventory_summary}\n"
-            f"{proprio_line}"
-            f"{policy_line}"
-            f"{memory_text}\n\n"
-            f"Allowed subtasks:\n{catalog_str}\n\n"
-            f"Rules:\n"
-            f"1. Write a concise 1-sentence 'thought' assessing what is visible, whether the target is in range, or if stuck.\n"
-            f"2. If already within mining range of the target block/trunk, pick 'acquire_resource' (not 'approach_target').\n"
-            f"3. If stuck in leaves/wall, looking steeply up/down, or no target is visible, pick an ego-reposition subtask "
-            f"('back_up', 'turn_left', 'turn_right', 'level_pitch', 'look_down') with point_2d=null.\n"
-            f"4. For target-directed subtasks, output native 0..1000 point_2d=[x, y] (x=horizontal 0..1000 left->right, "
-            f"y=vertical 0..1000 top->bottom) directly on the target in the image.\n"
-            f"5. Set needs_s3=true ONLY if the current directive is satisfied, you need crafting/equipping, or you are repeatedly blocked.\n"
-            f"Return JSON only."
-        )
+        lines = [f"Directive: {directive}"]
+        if target_hint:
+            lines.append(f"Hint: {target_hint}")
+        lines.append(f"Trigger: {handoff_reason} ({ticks_on_subtask}t) | Inv: {inventory_summary}")
+        if proprioception_text:
+            lines.append(f"Pose: {proprioception_text}")
+        if policy_summary:
+            lines.append(f"S1: {policy_summary}")
+        if memory_text:
+            lines.append(memory_text)
+        return "\n".join(lines)
 
     def decide(
         self,
@@ -217,7 +215,7 @@ class LocalTacticalS2:
         """Run one local tactical S2 call via ``llama-server``."""
         jpeg_bytes = _downscale_jpeg(frame_rgb, max_dim=self.frame_max_dim, quality=self.jpeg_quality)
         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-        prompt = self._build_prompt(
+        user_prompt = self._build_user_prompt(
             directive=directive,
             target_hint=target_hint,
             inventory_summary=inventory_summary,
@@ -232,7 +230,7 @@ class LocalTacticalS2:
             "model": self.model,
             "temperature": 0.0,
             "max_tokens": self.max_tokens,
-            "cache_prompt": False,
+            "cache_prompt": True,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
@@ -242,13 +240,14 @@ class LocalTacticalS2:
                 },
             },
             "messages": [
+                {"role": "system", "content": self._system_prompt},
                 {
                     "role": "user",
                     "content": [
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                        {"type": "text", "text": prompt},
+                        {"type": "text", "text": user_prompt},
                     ],
-                }
+                },
             ],
         }
 

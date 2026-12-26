@@ -176,3 +176,14 @@ class StructuredMemory:
                 lines.append(f"- {lm.to_line(current_pose=current_pose)}")
 
         return "\n".join(lines)
+
+    def format_compact_for_local_s2(self, max_records: int = 2) -> str:
+        """Ultra-compact recent subtask summary (~30-50 tokens) for fast local S2."""
+        if not self.records:
+            return "Recent: none"
+        recent = list(self.records)[-max_records:]
+        items = [
+            f"{r.subtask_id}({r.target_label or r.interaction_type})->{r.outcome}[{r.handoff_reason}]"
+            for r in recent
+        ]
+        return "Recent: " + "; ".join(items)

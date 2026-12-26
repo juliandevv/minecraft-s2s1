@@ -207,6 +207,26 @@ class HarnessBridge:
             self.events.append({"tick": tick, "type": "s3_trigger", "reason": reason})
         self.s3_replan_event.set()
 
+    def read_for_local_s2(
+        self,
+    ) -> tuple[int, np.ndarray | None, CameraPose | None, str, str, str, str, int, str]:
+        with self.lock:
+            frame = None if self.latest_frame is None else self.latest_frame.copy()
+            pose = self.latest_pose
+            reason = self.pending_reason
+            self.pending_reason = "poll"
+            return (
+                self.current_tick,
+                frame,
+                pose,
+                self.latest_inv_summary,
+                self.latest_proprioception,
+                self.memory.format_compact_for_local_s2(max_records=2),
+                reason,
+                max(0, self.current_tick - self.subtask_start_tick),
+                self.latest_policy_summary,
+            )
+
     def read_for_s3(self) -> tuple[int, np.ndarray | None, str, str, str, str, str, str]:
         with self.lock:
             frame = None if self.latest_frame is None else self.latest_frame.copy()
@@ -260,15 +280,13 @@ def local_s2_worker_loop(
             tick,
             frame,
             pose,
-            _hist_frames,
             inv_summary,
-            _craftable_text,
             proprio_text,
             memory_text,
             reason,
             ticks_on_subtask,
             policy_summary,
-        ) = bridge.read_for_s2()
+        ) = bridge.read_for_local_s2()
         if frame is None:
             continue
 
@@ -721,7 +739,12 @@ def main() -> None:
         bridge.request_replan(0, "init")
 
     last_s3_inv_counts = env.inventory_counts()
+    last_s3_craftable = _format_craftable()
     last_s3_inv_trigger_tick = -1000
+    s3_milestone_items = (
+        "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log",
+        "cobblestone", "coal", "iron_ore", "wooden_pickaxe", "stone_pickaxe", "crafting_table",
+    )
 
     active_subtask_id = "explore_for"
     active_target_label = ""
@@ -781,18 +804,25 @@ def main() -> None:
 
             # Consume any new System 3 strategic decision (non-blocking, 3-layer mode only)
             if three_layer:
-                if cur_inv_counts != last_s3_inv_counts and (tick - last_s3_inv_trigger_tick) >= 40:
+                cur_craftable_str = _format_craftable()
+                milestone_gained = any(
+                    cur_inv_counts.get(item, 0) > last_s3_inv_counts.get(item, 0)
+                    for item in s3_milestone_items
+                )
+                craftable_changed = cur_craftable_str != last_s3_craftable and cur_craftable_str != "(none)"
+                if (milestone_gained or craftable_changed) and (tick - last_s3_inv_trigger_tick) >= 60:
                     last_s3_inv_counts = dict(cur_inv_counts)
+                    last_s3_craftable = cur_craftable_str
                     last_s3_inv_trigger_tick = tick
                     bridge.update_snapshot(
                         tick,
                         frame,
                         cur_inv_summary,
                         pose=cur_pose,
-                        craftable_text=_format_craftable(),
+                        craftable_text=cur_craftable_str,
                         proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                     )
-                    bridge.request_s3_replan(tick, "inventory_change")
+                    bridge.request_s3_replan(tick, "craftable_ready" if craftable_changed else "milestone_gain")
 
                 s3_dec = bridge.consume_s3_decision()
                 if s3_dec is not None:
@@ -813,8 +843,13 @@ def main() -> None:
                                 bridge.events.append({"tick": tick, "type": "tool", "cmd": cmd, "ok": ok, "msg": msg})
                             print(f"[s3-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
                         last_s3_inv_counts = dict(cur_inv_counts)
+                        last_s3_craftable = _format_craftable()
                         last_s3_inv_trigger_tick = tick
-                    if any_tool_ok or (s3_dec.tactical_directive and s3_dec.tactical_directive != prev_dir):
+                    dir_changed = bool(
+                        s3_dec.tactical_directive
+                        and s3_dec.tactical_directive.strip().lower() != prev_dir.strip().lower()
+                    )
+                    if any_tool_ok or dir_changed:
                         bridge.update_snapshot(
                             tick,
                             frame,
