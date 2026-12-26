@@ -228,7 +228,7 @@ class LocalTacticalS2:
             f"Subtasks (s): {ids}.\n"
             "Rules:\n"
             "1. acquire_resource (for blocks/logs/stone/ore) and hunt_target (for mobs/sheep/animals) ALREADY walk toward AND mine/attack — use them directly even if the target is several blocks away. Only use approach_target for non-destructive navigation to a landmark.\n"
-            "2. Digging down/mining stone & pitch<+30deg -> look_down (p=null); once pitch>=+30deg -> acquire_resource on ground/stone.\n"
+            "2. When you have a pickaxe and need stone/cobblestone but only see grass/dirt/trees (no exposed gray stone), use dig_down (p=null) to excavate through dirt until gray stone is exposed or cobblestone is mined! Use jump_forward (p=null) to climb out of a pit afterward.\n"
             f"3. Stuck/occluded -> {ego_str} (p=null). If pose_stall occurred on a ledge/pit/terrain, use jump_forward to climb out (or back_up if blocked by a solid wall).\n"
             "4. NEVER default p to [500,500]. Point p=[x,y] (0..1000, x=left->right, y=top->bottom) at the EXACT visible target pixel, or set s=\"explore_for\" and p=null if not clearly visible.\n"
             "5. e=false by default. ONLY set e=true if target is completely absent after exploring, stuck after retrying, or a prerequisite tool/item is missing."

@@ -73,6 +73,12 @@ def execute_ego_primitive_action(
         env_action["forward"] = 1
         env_action["jump"] = 1
         env_action["camera"] = np.array([_pitch_step(-10.0, 5.0), 0.0], dtype=np.float32)
+    elif subtask_id == "dig_down":
+        env_action["attack"] = 1
+        if elapsed_ticks < 6:
+            env_action["forward"] = 1
+        max_pitch_step = 10.0 if cur_pitch < 62.0 else 3.0
+        env_action["camera"] = np.array([_pitch_step(68.0, max_pitch_step), 0.0], dtype=np.float32)
     elif subtask_id == "turn_left":
         env_action["camera"] = np.array([_pitch_step(0.0, 5.0), -4.5], dtype=np.float32)
     elif subtask_id == "turn_right":

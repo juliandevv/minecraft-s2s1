@@ -31,7 +31,13 @@ import urllib3.util.connection as urllib3_cn
 from adapters import MineStudioAdapter
 from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
-from harness.bridge import HarnessBridge, should_pause_on_trigger, should_wake_s2_on_s3
+from harness.bridge import (
+    HarnessBridge,
+    StallUnstickReflex,
+    check_raw_material_wake,
+    should_pause_on_trigger,
+    should_wake_s2_on_s3,
+)
 from harness.detector import DetectorConfig, StateDetector, StepObservation
 from harness.geometry import CameraPose, estimate_target_world_xyz, maybe_reproject_target
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, PolicyContext
@@ -379,6 +385,7 @@ def main() -> None:
     scan_explore = bool(s1_cfg.get("scan_explore", False)) if args.scan_explore is None else args.scan_explore
     crafting_memory = bool(s2_cfg.get("crafting_memory", False)) if args.crafting_memory is None else args.crafting_memory
     ego_primitives = bool(s1_cfg.get("ego_primitives", False)) if args.ego_primitives is None else args.ego_primitives
+    auto_unstick_on_stall = bool(s1_cfg.get("auto_unstick_on_stall", True))
     include_use_subtasks = bool(s1_cfg.get("include_use_subtasks", False))
     rich_s2 = bool(s2_cfg.get("rich_s2", False)) if args.rich_s2 is None else args.rich_s2
     reproject_3d = bool(s1_cfg.get("reproject_3d", False)) if args.reproject_3d is None else args.reproject_3d
@@ -597,6 +604,8 @@ def main() -> None:
     last_s3_inv_counts = env.inventory_counts()
     last_s3_craftable = _format_craftable()
     last_s3_inv_trigger_tick = -1000
+    raw_wake_last_ticks: dict[str, int] = {}
+    stall_reflex = StallUnstickReflex()
     s3_milestone_items = (
         "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log",
         "oak_planks", "birch_planks", "spruce_planks", "stick",
@@ -625,6 +634,8 @@ def main() -> None:
     paused_ticks = 0
     scan_ticks = 0
     ego_ticks = 0
+    reflex_ticks = 0
+    reflex_count = 0
     reproject_hits = 0
     reproject_misses = 0
     waiting_for_handoff_replan = should_pause_on_trigger("init", pause_on_replan, soft_replan_no_pause)
@@ -673,7 +684,8 @@ def main() -> None:
                     for item in s3_milestone_items
                 )
                 craftable_changed = cur_craftable_str != last_s3_craftable and cur_craftable_str != "(none)"
-                if (milestone_gained or craftable_changed) and (tick - last_s3_inv_trigger_tick) >= 60:
+                raw_wake_key = check_raw_material_wake(cur_inv_counts, raw_wake_last_ticks, tick, debounce_ticks=120)
+                if raw_wake_key is not None or ((milestone_gained or craftable_changed) and (tick - last_s3_inv_trigger_tick) >= 60):
                     last_s3_inv_counts = dict(cur_inv_counts)
                     last_s3_craftable = cur_craftable_str
                     last_s3_inv_trigger_tick = tick
@@ -685,7 +697,8 @@ def main() -> None:
                         craftable_text=cur_craftable_str,
                         proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                     )
-                    bridge.request_s3_replan(tick, "craftable_ready" if craftable_changed else "milestone_gain")
+                    wake_reason = "craftable_ready" if (raw_wake_key is not None or craftable_changed) else "milestone_gain"
+                    bridge.request_s3_replan(tick, wake_reason)
 
                 s3_dec = bridge.consume_s3_decision()
                 if s3_dec is not None:
@@ -790,6 +803,9 @@ def main() -> None:
                     if cur_inv_counts.get(k, 0) != subtask_start_inv.get(k, 0)
                 }
                 if tick > subtask_start_tick:
+                    sub_disp = detector.current_displacement()
+                    if sub_disp > 1.5 or any(v > 0 for v in inv_delta.values()):
+                        stall_reflex.reset()
                     rec = SubtaskRecord(
                         tick_start=subtask_start_tick,
                         tick_end=tick,
@@ -799,7 +815,7 @@ def main() -> None:
                         outcome=dec.prev_outcome if dec.prev_outcome != "none" else "interrupted",
                         handoff_reason=last_handoff_reason,
                         inv_delta=inv_delta,
-                        displacement_m=detector.current_displacement(),
+                        displacement_m=sub_disp,
                     )
                     _, cur_hint_for_plan = bridge.get_directive()
                     with bridge.lock:
@@ -923,6 +939,8 @@ def main() -> None:
             elif ego_primitives and active_spec.is_ego_primitive:
                 policy_ctx = PolicyContext()
                 ego_ticks += 1
+                if active_target_label == "unstick":
+                    reflex_ticks += 1
                 t_s1_1 = time.perf_counter()
                 t_sim0 = t_s1_1
                 step_res = env.step_ego_primitive(
@@ -1030,25 +1048,59 @@ def main() -> None:
             if sig is not None and sig.should_handoff:
                 last_handoff_reason = sig.reason
                 handoff_counts[sig.reason] = handoff_counts.get(sig.reason, 0) + 1
-                bridge.update_snapshot(
-                    tick,
-                    frame,
-                    cur_inv_summary,
-                    policy_ctx,
-                    pose=cur_pose,
-                    craftable_text=_format_craftable(),
-                    proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
-                    policy_summary=detector.format_policy_summary(policy_ctx),
-                )
-                handoff_gen = bridge.request_replan(tick, sig.reason, sig.details)
-                if should_pause_on_trigger(sig.reason, pause_on_replan, soft_replan_no_pause):
-                    waiting_for_handoff_replan = True
-                    waiting_gen = handoff_gen
-                    replan_wait_start_tick = tick
-                print(
-                    f"[detector @ tick {tick}] HANDOFF reason={sig.reason} score={sig.score:.2f} details={sig.details}",
-                    flush=True,
-                )
+                if sig.reason == "inventory_gain":
+                    stall_reflex.reset()
+
+                if sig.reason == "pose_stall" and auto_unstick_on_stall and ego_primitives:
+                    reflex_sub = stall_reflex.next_primitive()
+                    reflex_spec = get_subtask(reflex_sub)
+                    reflex_count += 1
+                    active_subtask_id = reflex_spec.subtask_id
+                    active_target_label = "unstick"
+                    active_interaction = "none"
+                    subtask_start_tick = tick
+                    subtask_start_inv = dict(cur_inv_counts)
+                    detector.reset_subtask(
+                        tick=tick,
+                        subtask_id=active_subtask_id,
+                        budget_ticks=reflex_spec.default_budget_ticks,
+                        initial_inventory=subtask_start_inv,
+                        has_target_mask=False,
+                        subtask_spec=reflex_spec,
+                    )
+                    with bridge.lock:
+                        bridge.subtask_start_tick = tick
+                        bridge.events.append({
+                            "tick": tick,
+                            "type": "auto_unstick_reflex",
+                            "subtask": reflex_sub,
+                            "streak": stall_reflex.streak,
+                            "details": sig.details,
+                        })
+                    print(
+                        f"[reflex @ tick {tick}] pose_stall -> {reflex_sub} (streak={stall_reflex.streak}, details={sig.details})",
+                        flush=True,
+                    )
+                else:
+                    bridge.update_snapshot(
+                        tick,
+                        frame,
+                        cur_inv_summary,
+                        policy_ctx,
+                        pose=cur_pose,
+                        craftable_text=_format_craftable(),
+                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        policy_summary=detector.format_policy_summary(policy_ctx),
+                    )
+                    handoff_gen = bridge.request_replan(tick, sig.reason, sig.details)
+                    if should_pause_on_trigger(sig.reason, pause_on_replan, soft_replan_no_pause):
+                        waiting_for_handoff_replan = True
+                        waiting_gen = handoff_gen
+                        replan_wait_start_tick = tick
+                    print(
+                        f"[detector @ tick {tick}] HANDOFF reason={sig.reason} score={sig.score:.2f} details={sig.details}",
+                        flush=True,
+                    )
 
             tick_dt = time.perf_counter() - t0
             tick_dts.append(tick_dt)
@@ -1160,12 +1212,15 @@ def main() -> None:
             "scan_explore": scan_explore,
             "crafting_memory": crafting_memory,
             "ego_primitives": ego_primitives,
+            "auto_unstick_on_stall": auto_unstick_on_stall,
             "rich_s2": rich_s2,
             "reproject_3d": reproject_3d,
             "reproject_hits": reproject_hits,
             "reproject_misses": reproject_misses,
             "paused_ticks": paused_ticks,
             "ego_ticks": ego_ticks,
+            "reflex_ticks": reflex_ticks,
+            "reflex_count": reflex_count,
             "scan_ticks": scan_ticks,
         },
         "camera_stability": {

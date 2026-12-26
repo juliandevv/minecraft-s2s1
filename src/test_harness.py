@@ -31,6 +31,8 @@ from local_s2 import (  # noqa: E402
 )
 from harness.bridge import (  # noqa: E402
     HarnessBridge,
+    StallUnstickReflex,
+    check_raw_material_wake,
     should_pause_on_trigger,
     should_wake_s2_on_s3,
 )
@@ -916,6 +918,82 @@ class TestWave3LongTermControl(unittest.TestCase):
         info_low_wood = {"inventory": {0: {"type": "oak_planks", "quantity": 4}}}
         summary = format_craftable_summary(info_low_wood)
         self.assertIn("do NOT craft sticks before having crafting_table", summary)
+
+
+class TestWave45ControlUpgrades(unittest.TestCase):
+    def test_dig_down_primitive_and_early_cobble_handoff(self) -> None:
+        cat = build_active_catalog(ego_primitives=True)
+        self.assertIn("dig_down", cat)
+        self.assertEqual(cat["dig_down"].default_budget_ticks, 55)
+        self.assertIn("inventory_gain", cat["dig_down"].progress_signals)
+
+        sim = _FakeSim()
+        adapter = MineStudioAdapter(sim=sim)
+        adapter.reset()
+        adapter.step_ego_primitive("dig_down", mask_profile="gathering", elapsed_ticks=2)
+        self.assertEqual(sim.env.last_action["attack"], 1)
+        self.assertEqual(sim.env.last_action["forward"], 1)
+        self.assertGreater(float(sim.env.last_action["camera"][0]), 0.0)
+
+        adapter.step_ego_primitive("dig_down", mask_profile="gathering", elapsed_ticks=20)
+        self.assertEqual(sim.env.last_action["attack"], 1)
+        self.assertEqual(sim.env.last_action["forward"], 0)
+
+        # Detector ignores dirt during dig_down, triggers inventory_gain on cobblestone >= 2
+        det = StateDetector()
+        det.reset_subtask(tick=0, subtask_id="dig_down", budget_ticks=55, initial_inventory={})
+        self.assertFalse(det.update(StepObservation(tick=15, inventory_counts={"dirt": 3})).should_handoff)
+        sig = det.update(StepObservation(tick=30, inventory_counts={"dirt": 3, "cobblestone": 2}))
+        self.assertTrue(sig.should_handoff)
+        self.assertEqual(sig.reason, "inventory_gain")
+
+    def test_auto_unstick_reflex_cycle_and_reset(self) -> None:
+        reflex = StallUnstickReflex()
+        seq = [reflex.next_primitive() for _ in range(4)]
+        self.assertEqual(seq, ["jump_forward", "back_up", "turn_right", "jump_forward"])
+        self.assertEqual(reflex.streak, 4)
+        reflex.reset()
+        self.assertEqual(reflex.streak, 0)
+        self.assertEqual(reflex.next_primitive(), "jump_forward")
+
+    def test_raw_material_wake_and_debounce(self) -> None:
+        last_wakes: dict[str, int] = {}
+        self.assertIsNone(check_raw_material_wake({"oak_log": 2}, last_wakes, tick=10))
+        self.assertEqual(check_raw_material_wake({"oak_log": 3}, last_wakes, tick=20), "logs_for_wood_pick")
+        # Debounced within 120 ticks
+        self.assertIsNone(check_raw_material_wake({"oak_log": 4}, last_wakes, tick=80))
+        # Fires again after debounce if still uncrafted
+        self.assertEqual(check_raw_material_wake({"oak_log": 4}, last_wakes, tick=145), "logs_for_wood_pick")
+        # Suppressed once wooden_pickaxe is crafted
+        self.assertIsNone(check_raw_material_wake({"oak_log": 4, "wooden_pickaxe": 1}, last_wakes, tick=300))
+        # Triggers on cobblestone >= 3 for stone pickaxe
+        self.assertEqual(
+            check_raw_material_wake({"wooden_pickaxe": 1, "cobblestone": 3}, last_wakes, tick=310),
+            "cobble_for_stone_pick",
+        )
+        # Triggers on cobblestone >= 8 for furnace
+        self.assertEqual(
+            check_raw_material_wake({"stone_pickaxe": 1, "cobblestone": 8}, last_wakes, tick=320),
+            "cobble_for_furnace",
+        )
+        # Triggers on mutton + furnace for smelt
+        self.assertEqual(
+            check_raw_material_wake({"stone_pickaxe": 1, "furnace": 1, "mutton": 1}, last_wakes, tick=330),
+            "mutton_for_smelt",
+        )
+
+    def test_cam_ema_alpha_light_smoothing_responsiveness(self) -> None:
+        sim = _FakeSim()
+        adapter = MineStudioAdapter(sim=sim)
+        adapter.reset()
+        # With alpha=0.20, output is 80% new + 20% prev (snappy, minimal lag)
+        res = adapter.step_agent_action(
+            {"camera": np.array([10.0, -5.0], dtype=np.float32)},
+            mask_profile="navigation",
+            cam_ema_alpha=0.20,
+        )
+        self.assertAlmostEqual(res.camera_delta_deg[0], 8.0, places=3)
+        self.assertAlmostEqual(res.camera_delta_deg[1], -4.0, places=3)
 
 
 if __name__ == "__main__":

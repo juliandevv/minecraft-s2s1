@@ -208,7 +208,7 @@ class StateDetector:
         self.subtask_start_tick = tick
         self.budget_ticks = max(6, int(budget_ticks))
         self.has_target_mask = bool(has_target_mask)
-        self.target_label = (target_label or "").strip().lower()
+        self.target_label = (target_label or ("stone" if subtask_id == "dig_down" else "")).strip().lower()
         self.target_hint = (target_hint or "").strip().lower()
         self.start_inventory = dict(initial_inventory or {})
         self._prev_inv_counts = dict(self.start_inventory)

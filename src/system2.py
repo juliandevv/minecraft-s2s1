@@ -396,8 +396,9 @@ class SpatialSystem2Orchestrator:
         craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
         ego_hint = (
             "If stuck in leaves/wall, looking steeply up/down, or no target is visible, use an ego-reposition subtask "
-            "('back_up', 'jump_forward', 'turn_left', 'turn_right', 'level_pitch', or 'look_down') with null target_point_yx. "
-            "If pose_stall occurred on a ledge/pit/terrain, use 'jump_forward' to climb out (or 'back_up' if blocked by a solid wall).\n"
+            "('back_up', 'jump_forward', 'dig_down', 'turn_left', 'turn_right', 'level_pitch', or 'look_down') with null target_point_yx. "
+            "When you have a pickaxe and need stone/cobblestone but only see grass/dirt/trees (no exposed gray stone), use 'dig_down' to excavate through dirt until gray stone is exposed or cobblestone is mined! "
+            "If pose_stall occurred on a ledge/pit/terrain or after digging down, use 'jump_forward' to climb out (or 'back_up' if blocked by a solid wall).\n"
             if any(getattr(s, "is_ego_primitive", False) for s in self.subtask_catalog.values())
             else ""
         )
@@ -561,8 +562,8 @@ class StrategicSystem3Decision(BaseModel):
     fallback_commands: list[str] = Field(
         default_factory=list,
         description=(
-            "Optional ordered list (0-5) of deterministic crafting/equip commands to execute NOW "
-            "(e.g. ['craft:planks', 'craft:sticks', 'craft:crafting_table', 'craft:wooden_pickaxe', 'equip:wooden_pickaxe'])."
+            "Optional ordered list (0-8) of deterministic crafting/equip commands to execute NOW in one batch "
+            "(e.g. ['craft:planks', 'craft:planks', 'craft:planks', 'craft:crafting_table', 'craft:sticks', 'craft:wooden_pickaxe', 'equip:wooden_pickaxe'])."
         ),
     )
     goal_complete: bool = Field(
@@ -660,10 +661,11 @@ class StrategicSystem3Orchestrator:
             f"{proprio_line}"
             f"{memory_text}\n\n"
             f"Rules:\n"
-            f"1. Check inventory & craftable recipes against ALL steps of the objective. If materials are ready to craft "
-            f"planks/sticks/crafting_table/wooden_pickaxe/stone_pickaxe or equip a crafted pickaxe, chain the needed commands "
-            f"in fallback_commands in dependency order (remember: 1 log -> 4 planks, 2 planks -> 4 sticks, 4 planks -> crafting_table, "
-            f"3 planks + 2 sticks -> wooden_pickaxe, 3 cobblestone + 2 sticks -> stone_pickaxe; always equip wooden_pickaxe before mining stone).\n"
+            f"1. Check inventory & craftable recipes against ALL steps of the objective. As soon as raw materials are available, "
+            f"batch the ENTIRE craft+equip chain in ONE fallback_commands list (up to 8 commands) in dependency order: "
+            f"e.g. with >=3 logs emit ['craft:planks','craft:planks','craft:planks','craft:crafting_table','craft:sticks','craft:wooden_pickaxe','equip:wooden_pickaxe']; "
+            f"with >=3 cobblestone emit ['craft:stone_pickaxe','equip:stone_pickaxe']; with >=8 cobblestone emit ['craft:furnace']. "
+            f"Always equip wooden_pickaxe before mining stone.\n"
             f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
             f"3. Respect PlanState failed attempts, DEPS failure explanations, and exhausted zones: if a zone is exhausted, instruct local S2 to relocate >=15m away before retrying that target.\n"
             f"4. Set tactical_directive to a concise, action-canonical instruction for the single next physical action local S2 should execute AFTER those commands (e.g., 'Chop oak_log', 'Mine cobblestone', 'Hunt sheep', 'Explore for oak trees'). NEVER start a directive with 'Approach ...' when the goal is to mine, chop, or hunt.\n"
@@ -727,7 +729,7 @@ class StrategicSystem3Orchestrator:
             )
             decision.fallback_commands = [
                 c.strip() for c in (decision.fallback_commands or []) if isinstance(c, str) and c.strip()
-            ][:6]
+            ][:8]
 
             self.stats.calls_ok += 1
             self._consecutive_429 = 0

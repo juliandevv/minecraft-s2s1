@@ -67,6 +67,66 @@ def should_wake_s2_on_s3(
     return False
 
 
+class StallUnstickReflex:
+    """Deterministic subsumption-style unstick cycle triggered on ``pose_stall``."""
+
+    CYCLE: tuple[str, ...] = ("jump_forward", "back_up", "turn_right", "jump_forward")
+
+    def __init__(self) -> None:
+        self.streak: int = 0
+
+    def next_primitive(self) -> str:
+        prim = self.CYCLE[self.streak % len(self.CYCLE)]
+        self.streak += 1
+        return prim
+
+    def reset(self) -> None:
+        self.streak = 0
+
+
+_RAW_LOG_KEYS: tuple[str, ...] = (
+    "oak_log",
+    "birch_log",
+    "spruce_log",
+    "jungle_log",
+    "acacia_log",
+    "dark_oak_log",
+)
+
+
+def check_raw_material_wake(
+    inv_counts: dict[str, int],
+    last_wake_ticks: dict[str, int],
+    tick: int,
+    debounce_ticks: int = 120,
+) -> str | None:
+    """Return a milestone key if raw materials crossed a craft/smelt threshold (debounced)."""
+    total_logs = sum(inv_counts.get(k, 0) for k in _RAW_LOG_KEYS)
+    has_wood_or_better_pick = any(
+        inv_counts.get(k, 0) > 0 for k in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe")
+    )
+    has_stone_or_better_pick = any(
+        inv_counts.get(k, 0) > 0 for k in ("stone_pickaxe", "iron_pickaxe")
+    )
+
+    candidates: list[tuple[str, bool]] = [
+        ("logs_for_wood_pick", total_logs >= 3 and not has_wood_or_better_pick),
+        ("cobble_for_stone_pick", inv_counts.get("cobblestone", 0) >= 3 and not has_stone_or_better_pick),
+        ("cobble_for_furnace", inv_counts.get("cobblestone", 0) >= 8 and inv_counts.get("furnace", 0) <= 0),
+        (
+            "mutton_for_smelt",
+            inv_counts.get("mutton", 0) >= 1
+            and inv_counts.get("furnace", 0) >= 1
+            and inv_counts.get("cooked_mutton", 0) <= 0,
+        ),
+    ]
+    for key, ready in candidates:
+        if ready and (tick - last_wake_ticks.get(key, -10_000)) >= debounce_ticks:
+            last_wake_ticks[key] = tick
+            return key
+    return None
+
+
 class HarnessBridge:
     """Thread-safe bridge between the 20 Hz System 1 loop and async S2/S3 workers."""
 
