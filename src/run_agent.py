@@ -352,6 +352,18 @@ def main() -> None:
     agent.reset()
 
     first_frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
+    # Seed System 1 with an initial forward-horizon approach waypoint so tick 0..N is never a blank mask
+    agent.set_goal(
+        GoalSpec(
+            skill_id="explore_for",
+            instruction="Initial forward exploration toward visible horizon.",
+            interaction_type="approach",
+            target_point_yx=(460, 500),
+            goal_image=first_frame,
+            max_ticks=SUBTASK_CATALOG["explore_for"].default_budget_ticks,
+            metadata={"target_label": "horizon", "steve1_prompt": SUBTASK_CATALOG["explore_for"].fallback_text_prompt},
+        )
+    )
     container = None
     stream = None
     if not args.no_video:

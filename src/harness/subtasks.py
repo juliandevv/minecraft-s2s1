@@ -55,15 +55,15 @@ class SubtaskSpec:
 SUBTASK_CATALOG: dict[str, SubtaskSpec] = {
     "explore_for": SubtaskSpec(
         subtask_id="explore_for",
-        description="Explore / look around / move to fresh terrain to locate a target.",
-        interaction_type="none",
-        interaction_id=-1,
+        description="Walk or swivel toward a visible clearing, horizon, or left/right edge waypoint to locate targets.",
+        interaction_type="approach",
+        interaction_id=6,
         action_mask_profile="navigation",
         default_budget_ticks=140,
         progress_signals=("pose_displacement", "visual_novelty"),
         failure_signatures=("pose_stall", "budget_expired"),
         completion_criterion="target_visible_or_repositioned",
-        requires_target_mask=False,
+        requires_target_mask=True,
         fallback_text_prompt="climb up",
     ),
     "approach_target": SubtaskSpec(

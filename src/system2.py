@@ -97,6 +97,7 @@ class System2Orchestrator:
         self.stats = System2Stats()
         self.backoff_until = 0.0
         self._consecutive_429 = 0
+        self._fallback_swivel_toggle = False
 
     def _build_config(self) -> Any:
         from google.genai import types
@@ -336,6 +337,7 @@ class SpatialSystem2Orchestrator:
         self.stats = System2Stats()
         self.backoff_until = 0.0
         self._consecutive_429 = 0
+        self._fallback_swivel_toggle = False
 
     def _build_config(self) -> Any:
         from google.genai import types
@@ -396,11 +398,12 @@ class SpatialSystem2Orchestrator:
             f"Allowed subtask catalog:\n{catalog_str}\n\n"
             f"Instructions:\n"
             f"1. Visually verify whether the previous subtask succeeded, is in_progress, failed, or none.\n"
-            f"2. Choose the next subtask_id from the catalog and matching interaction_type.\n"
-            f"3. If the target object/block/mob is visible in the image, provide its normalized 0..1000 "
-            f"target_point_yx=[y, x] and/or target_bbox_yxyx=[ymin, xmin, ymax, xmax] so System 1 can mask it.\n"
-            f"4. If no target is visible or the agent is stuck, choose 'explore_for' (or 'swim_escape' if in water) "
-            f"with interaction_type='none' and null target_point_yx/target_bbox_yxyx.\n"
+            f"2. Check ground-truth inventory against ALL parts of the objective. Once one resource quota is met, "
+            f"immediately switch to the next unfulfilled resource (e.g., look down and mine dirt/grass ground).\n"
+            f"3. Choose the next subtask_id from the catalog and matching interaction_type.\n"
+            f"4. ALWAYS provide a normalized 0..1000 target_point_yx=[y, x] (and optional target_bbox_yxyx) so System 1 "
+            f"never receives a blank mask. Even for 'explore_for' or stall recovery, point at a visible clearing, horizon, "
+            f"or far-left [480, 100] / far-right [480, 900] edge to walk or swivel toward fresh terrain.\n"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )
@@ -466,7 +469,11 @@ class SpatialSystem2Orchestrator:
             decision.interaction_type = spec.interaction_type
             decision.target_point_yx = _sanitize_point_yx(decision.target_point_yx)
             decision.target_bbox_yxyx = _sanitize_bbox_yxyx(decision.target_bbox_yxyx)
-            if not spec.requires_target_mask:
+            if spec.requires_target_mask and decision.target_point_yx is None and decision.target_bbox_yxyx is None:
+                # Never send a blank mask to ROCKET-3: alternate left/right swivel-to edge waypoint
+                self._fallback_swivel_toggle = not self._fallback_swivel_toggle
+                decision.target_point_yx = [480, 120] if self._fallback_swivel_toggle else [480, 880]
+            elif not spec.requires_target_mask:
                 decision.target_point_yx = None
                 decision.target_bbox_yxyx = None
 

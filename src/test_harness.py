@@ -73,7 +73,8 @@ class TestSubtasks(unittest.TestCase):
         self.assertEqual(get_subtask("approach_target").interaction_id, 6)
         self.assertEqual(get_subtask("hunt_target").interaction_id, 0)
         self.assertEqual(get_subtask("interact_target").interaction_id, 3)
-        self.assertEqual(get_subtask("explore_for").interaction_id, -1)
+        self.assertEqual(get_subtask("explore_for").interaction_id, 6)
+        self.assertTrue(get_subtask("explore_for").requires_target_mask)
         self.assertEqual(resolve_interaction_id("mine"), 2)
         self.assertEqual(resolve_interaction_id(None, "hunt_target"), 0)
 
