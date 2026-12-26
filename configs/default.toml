@@ -5,7 +5,7 @@
 target_hz = 20
 obs_size = [128, 128]          # 128x128 matches VPT native input; 224x224 optional
 render_size = [640, 360]       # cap render resolution to preserve VRAM & thermals
-gpu_render = true              # sets MINESTUDIO_GPU_RENDER=1 (VirtualGL)
+gpu_render = false             # headless Xvfb on WSL2 (VirtualGL unsupported in WSL2)
 max_episode_ticks = 6000       # 5 minutes at 20 Hz
 
 [system1]
@@ -17,7 +17,9 @@ default_max_ticks = 200        # ~10 seconds per primitive
 
 [system2]
 provider = "google-genai"
-model = "gemini-2.5-flash"     # TODO: update to preferred Flash / Flash-Lite model ID
+model = "gemini-3.5-flash-lite"
+media_resolution = "medium"    # 560 img tokens (avoid default HIGH = 1,120 tokens)
+thinking_level = "minimal"     # keep p95 latency ~1s on 4s polling cadence
 poll_interval_sec = 4.0        # async polling cadence (3 - 5 s)
 history_length = 5             # rolling window of recent actions in prompt context
 frame_max_dim = 512            # downscale screenshots before API upload
