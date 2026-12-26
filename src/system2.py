@@ -133,14 +133,22 @@ class System2Orchestrator:
         current_skill: str,
         history: list[str],
         stalled: bool,
+        ticks_on_skill: int = 0,
+        ticks_since_inv_change: int = 0,
     ) -> str:
         skills_str = ", ".join(f'"{s}"' for s in self.allowed_skills)
         hist_str = "\n".join(f"- {h}" for h in history) if history else "- (none yet)"
         stall_note = (
             "WARNING: The 3-second visual stall watchdog fired! The agent appears stuck or spinning. "
-            "Pick a different movement/recovery skill (e.g. 'look around', 'explore', 'walk forward') "
-            "or a helpful fallback_command.\n"
+            "Pick a DIFFERENT movement/recovery skill (e.g. 'look around', 'explore', 'walk forward').\n"
             if stalled
+            else ""
+        )
+        progress_note = (
+            f"NOTE: Inventory has NOT changed for {ticks_since_inv_change} ticks (~{ticks_since_inv_change/20:.0f}s) "
+            f"while running '{current_skill}'. If the agent is digging/chopping without picking up drops or stuck in a pit, "
+            f"chain a short repositioning skill ('walk forward', 'explore', or 'look around') before resuming gathering.\n"
+            if ticks_since_inv_change >= 200
             else ""
         )
         tool_section = (
@@ -152,10 +160,10 @@ class System2Orchestrator:
         return (
             f"You are the System 2 high-level planner for a Minecraft survival agent.\n"
             f"Overall objective: {goal}\n"
-            f"Current System 1 skill: \"{current_skill}\"\n"
-            f"Ground-truth inventory: {inventory_summary}\n"
+            f"Current System 1 skill: \"{current_skill}\" (active for {ticks_on_skill} ticks, ~{ticks_on_skill/20:.0f}s)\n"
+            f"Ground-truth inventory: {inventory_summary} (unchanged for {ticks_since_inv_change} ticks)\n"
             f"Recent history:\n{hist_str}\n"
-            f"{stall_note}\n"
+            f"{stall_note}{progress_note}\n"
             f"Choose the next sub-goal strictly from this allowed skill menu:\n"
             f"[{skills_str}]\n\n"
             f"{tool_section}"
@@ -170,6 +178,8 @@ class System2Orchestrator:
         current_skill: str,
         history: list[str],
         stalled: bool = False,
+        ticks_on_skill: int = 0,
+        ticks_since_inv_change: int = 0,
     ) -> tuple[System2Decision | None, dict[str, Any]]:
         """Call the VLM once. Returns (decision_or_none, meta_dict)."""
         now = time.monotonic()
@@ -179,7 +189,15 @@ class System2Orchestrator:
         from google.genai import types
 
         jpeg_bytes = downscale_jpeg(frame_rgb, max_dim=self.frame_max_dim)
-        prompt = self._build_prompt(goal, inventory_summary, current_skill, history, stalled)
+        prompt = self._build_prompt(
+            goal,
+            inventory_summary,
+            current_skill,
+            history,
+            stalled,
+            ticks_on_skill=ticks_on_skill,
+            ticks_since_inv_change=ticks_since_inv_change,
+        )
         cfg = self._build_config()
 
         self.stats.calls_total += 1

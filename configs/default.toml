@@ -32,6 +32,7 @@ ssim_stall_threshold = 0.96    # trigger immediate System 2 replan if scene is s
 [skills]
 allowed = [
   "chop trees",
+  "get dirt",
   "collect dirt",
   "mine stone",
   "gather wood",

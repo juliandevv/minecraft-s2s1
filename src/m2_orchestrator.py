@@ -97,6 +97,8 @@ class SharedBridge:
         self.latest_inventory: str = "empty"
         self.current_skill: str = initial_skill
         self.current_tick: int = 0
+        self.skill_start_tick: int = 0
+        self.last_inv_change_tick: int = 0
         self.stall_pending: bool = False
         self.history: collections.deque[str] = collections.deque(maxlen=history_length)
 
@@ -107,7 +109,9 @@ class SharedBridge:
         with self.lock:
             self.current_tick = tick
             self.latest_frame = frame
-            self.latest_inventory = inv_summary
+            if inv_summary != self.latest_inventory:
+                self.last_inv_change_tick = tick
+                self.latest_inventory = inv_summary
 
     def trigger_stall(self, tick: int, score: float) -> None:
         with self.lock:
@@ -124,7 +128,7 @@ class SharedBridge:
         with self.lock:
             self.history.append(entry)
 
-    def read_for_s2(self) -> tuple[int, np.ndarray | None, str, str, list[str], bool]:
+    def read_for_s2(self) -> tuple[int, np.ndarray | None, str, str, list[str], bool, int, int]:
         with self.lock:
             frame = None if self.latest_frame is None else self.latest_frame.copy()
             stalled = self.stall_pending
@@ -136,6 +140,8 @@ class SharedBridge:
                 self.current_skill,
                 list(self.history),
                 stalled,
+                max(0, self.current_tick - self.skill_start_tick),
+                max(0, self.current_tick - self.last_inv_change_tick),
             )
 
     def post_decision(self, tick: int, decision: System2Decision | None, meta: dict[str, Any], stalled: bool) -> None:
@@ -166,7 +172,7 @@ def s2_worker_loop(
         if bridge.stop_event.is_set():
             break
 
-        tick, frame, inv_summary, current_skill, history, stalled = bridge.read_for_s2()
+        tick, frame, inv_summary, current_skill, history, stalled, ticks_on_skill, ticks_since_inv = bridge.read_for_s2()
         if frame is None:
             continue
 
@@ -177,6 +183,8 @@ def s2_worker_loop(
             current_skill=current_skill,
             history=history,
             stalled=stalled,
+            ticks_on_skill=ticks_on_skill,
+            ticks_since_inv_change=ticks_since_inv,
         )
         bridge.post_decision(tick, decision, meta, stalled)
         if decision is not None:
@@ -376,6 +384,7 @@ def main() -> None:
                         skill_switches += 1
                         with bridge.lock:
                             bridge.current_skill = current_skill
+                            bridge.skill_start_tick = tick
                         bridge.push_history(f"tick {tick}: switched skill -> '{current_skill}'")
                         print(f"[switch @ tick {tick}] -> {current_skill!r} (reset_mem={args.reset_memory_on_switch})", flush=True)
 
