@@ -84,6 +84,16 @@ def draw_hud(
         draw.rectangle([(w - badge_w - 6, 5), (w - 6, 25)], fill=(210, 40, 40, 235))
         draw.text((w - badge_w + 6, 8), "STALL !!", fill=(255, 255, 255, 255), font=font_md)
 
+    # Initial goal title banner for the first 4 seconds (80 ticks)
+    goal_text = state.get("goal")
+    if goal_text and tick < 80:
+        goal_lines = textwrap.wrap(f"GOAL: {goal_text}", width=max(42, (w - 28) // 7))[:4]
+        box_h = 14 + 16 * len(goal_lines)
+        box_y = top_h + 10
+        draw.rectangle([(10, box_y), (w - 10, box_y + box_h)], fill=(18, 30, 52, 225), outline=(110, 175, 255, 230), width=1)
+        for idx, line in enumerate(goal_lines):
+            draw.text((18, box_y + 7 + idx * 16), line, fill=(245, 250, 255, 255), font=font_sm)
+
     # Bottom bar: latest System 2 status, latency, tool, and observation
     obs_text = state.get("s2_obs", "(waiting for first System 2 call...)")
     s2_status = state.get("s2_status", "--")
@@ -131,6 +141,7 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
     font_md = load_font(13)
 
     state: dict[str, Any] = {
+        "goal": None,
         "skill": "chop trees",
         "inv": "empty",
         "hz": None,
@@ -152,7 +163,9 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                 evt = events[evt_idx]
                 evt_idx += 1
                 etype = evt.get("type")
-                if etype == "state":
+                if etype == "meta":
+                    state["goal"] = evt.get("goal", state["goal"])
+                elif etype == "state":
                     state["skill"] = evt.get("skill", state["skill"])
                     state["inv"] = evt.get("inv", state["inv"])
                     state["hz"] = evt.get("hz", state["hz"])

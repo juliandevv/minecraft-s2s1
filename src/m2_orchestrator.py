@@ -29,7 +29,7 @@ from PIL import Image
 from skimage.metrics import structural_similarity as ssim
 
 from system2 import System2Decision, System2Orchestrator
-from tools import execute_fallback_command, summarize_inventory
+from tools import execute_fallback_command, parse_inventory, summarize_inventory
 
 try:
     import tomllib
@@ -214,6 +214,9 @@ def main() -> None:
     parser.add_argument("--run-record", type=Path, default=None)
     parser.add_argument("--no-tools", action="store_true", help="Disable custom fallback_command tools (pure S2<->S1 test)")
     parser.add_argument("--reset-memory-on-switch", action="store_true", help="Reset STEVE-1 recurrent memory when skill changes")
+    parser.add_argument("--empty-hand-on-switch", action="store_true", help="Select an empty hotbar slot on skill switch so STEVE-1 does not place gathered blocks")
+    parser.add_argument("--min-skill-ticks", type=int, default=0, help="Minimum ticks to dwell on a skill before allowing non-emergency switches")
+    parser.add_argument("--poll-interval", type=float, default=None, help="Override [system2].poll_interval_sec")
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -297,11 +300,20 @@ def main() -> None:
     stream.pix_fmt = "yuv420p"
 
     bridge = SharedBridge(initial_skill=initial_skill, history_length=int(s2_cfg.get("history_length", 5)))
+    bridge.events.append({
+        "tick": 0,
+        "type": "meta",
+        "goal": args.goal,
+        "model": s2_cfg["model"],
+        "min_skill_ticks": args.min_skill_ticks,
+        "empty_hand_on_switch": args.empty_hand_on_switch,
+    })
     bridge.update_snapshot(0, first_frame, summarize_inventory(info))
 
+    poll_interval = float(args.poll_interval if args.poll_interval is not None else s2_cfg.get("poll_interval_sec", 4.0))
     worker = threading.Thread(
         target=s2_worker_loop,
-        args=(bridge, s2, args.goal, float(s2_cfg.get("poll_interval_sec", 4.0))),
+        args=(bridge, s2, args.goal, poll_interval),
         daemon=True,
     )
     worker.start()
@@ -377,16 +389,31 @@ def main() -> None:
                         print(f"[tool @ tick {tick}] {dec.fallback_command} -> ok={ok}: {msg}", flush=True)
 
                     if dec.skill_prompt != current_skill:
-                        current_skill = dec.skill_prompt
-                        condition = get_condition(current_skill)
-                        if args.reset_memory_on_switch:
-                            memory = model.initial_state(condition, batch_size=1)
-                        skill_switches += 1
-                        with bridge.lock:
-                            bridge.current_skill = current_skill
-                            bridge.skill_start_tick = tick
-                        bridge.push_history(f"tick {tick}: switched skill -> '{current_skill}'")
-                        print(f"[switch @ tick {tick}] -> {current_skill!r} (reset_mem={args.reset_memory_on_switch})", flush=True)
+                        ticks_on_cur = tick - bridge.skill_start_tick
+                        is_emergency = (dec.skill_prompt == "swim") or ((tick - last_stall_tick) <= 80)
+                        if args.min_skill_ticks > 0 and ticks_on_cur < args.min_skill_ticks and not is_emergency:
+                            print(
+                                f"[dwell @ tick {tick}] holding {current_skill!r} ({ticks_on_cur}/{args.min_skill_ticks} ticks); "
+                                f"deferred switch to {dec.skill_prompt!r}",
+                                flush=True,
+                            )
+                        else:
+                            if args.empty_hand_on_switch:
+                                slots = parse_inventory(info)
+                                empty_slot = next((s + 1 for s in range(9) if s not in slots), None)
+                                if empty_slot is not None:
+                                    _ok, _msg, obs, info = execute_fallback_command(sim, f"hotbar:{empty_slot}", obs, info)
+                                    print(f"[hand @ tick {tick}] selected empty hotbar slot {empty_slot}", flush=True)
+                            current_skill = dec.skill_prompt
+                            condition = get_condition(current_skill)
+                            if args.reset_memory_on_switch:
+                                memory = model.initial_state(condition, batch_size=1)
+                            skill_switches += 1
+                            with bridge.lock:
+                                bridge.current_skill = current_skill
+                                bridge.skill_start_tick = tick
+                            bridge.push_history(f"tick {tick}: switched skill -> '{current_skill}'")
+                            print(f"[switch @ tick {tick}] -> {current_skill!r} (reset_mem={args.reset_memory_on_switch})", flush=True)
 
                 # System 1 (STEVE-1) forward pass
                 img_t = torch.from_numpy(obs["image"]).to(device=device, non_blocking=True).unsqueeze(0).unsqueeze(0)

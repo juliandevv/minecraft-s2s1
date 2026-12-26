@@ -145,10 +145,10 @@ class System2Orchestrator:
             else ""
         )
         progress_note = (
-            f"NOTE: Inventory has NOT changed for {ticks_since_inv_change} ticks (~{ticks_since_inv_change/20:.0f}s) "
-            f"while running '{current_skill}'. If the agent is digging/chopping without picking up drops or stuck in a pit, "
+            f"NOTE: Inventory has NOT changed for {ticks_since_inv_change} ticks while running '{current_skill}' "
+            f"(active for {ticks_on_skill} ticks). If the agent is digging/chopping without picking up drops or stuck in a pit, "
             f"chain a short repositioning skill ('walk forward', 'explore', or 'look around') before resuming gathering.\n"
-            if ticks_since_inv_change >= 200
+            if min(ticks_on_skill, ticks_since_inv_change) >= 200
             else ""
         )
         tool_section = (
