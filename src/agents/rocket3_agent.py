@@ -49,6 +49,8 @@ class Rocket3Agent:
         obs_size: tuple[int, int] = (224, 224),
         use_sam2: bool = False,
         cache_goal_encoding: bool = True,
+        temperature: float = 1.0,
+        top_p: float | None = None,
     ) -> None:
         self.repo_id = repo_id
         self.filename = filename
@@ -59,6 +61,8 @@ class Rocket3Agent:
         self.obs_size = (int(obs_size[0]), int(obs_size[1]))
         self.use_sam2 = use_sam2
         self.cache_goal_encoding = cache_goal_encoding
+        self.temperature = float(temperature)
+        self.top_p = float(top_p) if top_p is not None else None
 
         if checkpoint_path is not None and Path(checkpoint_path).is_file():
             resolved_ckpt = str(Path(checkpoint_path).expanduser().resolve())
@@ -175,6 +179,7 @@ class Rocket3Agent:
         if self.reset_memory_on_goal:
             with torch.inference_mode():
                 self._state_in = self.policy.initial_state(batch_size=1)
+            self._env_prev_action = self._zero_prev_action()
 
     def act(self, obs: Any) -> tuple[dict[str, np.ndarray], PolicyContext]:
         img_np = obs["image"] if isinstance(obs, dict) else obs
@@ -210,7 +215,22 @@ class Rocket3Agent:
                     cached_goal_patches=self._cached_goal_patches,
                 )
 
-            action_t = self.policy.pi_head.sample(latents["pi_logits"], deterministic=self.deterministic)
+            logits = latents["pi_logits"]
+            if not self.deterministic and (self.temperature != 1.0 or (self.top_p is not None and 0.0 < self.top_p < 1.0)):
+                scaled: dict[str, torch.Tensor] = {}
+                for k, v in logits.items():
+                    lv = v.float() / max(1e-4, self.temperature)
+                    if self.top_p is not None and 0.0 < self.top_p < 1.0:
+                        sorted_logits, sorted_idx = torch.sort(lv, descending=True, dim=-1)
+                        cum_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+                        remove = cum_probs > self.top_p
+                        remove[..., 1:] = remove[..., :-1].clone()
+                        remove[..., 0] = False
+                        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                        lv = torch.full_like(lv, float("-inf")).scatter(-1, sorted_idx, sorted_logits)
+                    scaled[k] = lv
+                logits = scaled
+            action_t = self.policy.pi_head.sample(logits, deterministic=self.deterministic)
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
 

@@ -235,13 +235,21 @@ def build_agent(
     backend_override: str | None,
     ckpt_override: str | None,
     cache_goal_encoding: bool = True,
+    reset_mem_override: bool | None = None,
+    temperature_override: float | None = None,
+    top_p_override: float | None = None,
+    deterministic_override: bool | None = None,
 ) -> tuple[str, ActionAgent]:
     s1_cfg = cfg["system1"]
     sim_cfg = cfg["sim"]
     backend = (backend_override or s1_cfg.get("backend", "rocket3")).lower().strip()
     obs_size = tuple(int(x) for x in sim_cfg.get("obs_size", [224, 224]))
     dtype = str(s1_cfg.get("dtype", "bf16"))
-    reset_mem = bool(s1_cfg.get("reset_memory_on_goal", False))
+    reset_mem = bool(s1_cfg.get("reset_memory_on_goal", False)) if reset_mem_override is None else reset_mem_override
+    temp = float(s1_cfg.get("temperature", 1.0)) if temperature_override is None else temperature_override
+    top_p_raw = s1_cfg.get("top_p", None) if top_p_override is None else top_p_override
+    top_p = float(top_p_raw) if top_p_raw is not None and float(top_p_raw) > 0.0 else None
+    det = bool(s1_cfg.get("deterministic", False)) if deterministic_override is None else deterministic_override
 
     if backend == "rocket3":
         agent: ActionAgent = Rocket3Agent(
@@ -250,11 +258,13 @@ def build_agent(
             checkpoint_path=ckpt_override,
             device="cuda",
             dtype=dtype,
-            deterministic=bool(s1_cfg.get("deterministic", False)),
+            deterministic=det,
             reset_memory_on_goal=reset_mem,
             obs_size=(obs_size[0], obs_size[1]),
             use_sam2=bool(s1_cfg.get("use_sam2", False)),
             cache_goal_encoding=cache_goal_encoding,
+            temperature=temp,
+            top_p=top_p,
         )
         return "rocket3", agent
 
@@ -292,6 +302,13 @@ def main() -> None:
     parser.add_argument("--no-action-mask", action="store_true")
     parser.add_argument("--no-goal-cache", action="store_true", help="Disable ROCKET-3 static goal-patch caching (for A/B profiling)")
     parser.add_argument("--no-video", action="store_true", help="Skip H.264 MP4 recording (for pure control-loop profiling)")
+    parser.add_argument("--reset-mem-on-goal", action="store_true", default=None, help="Reset S1 recurrent memory & prev_action on every goal switch")
+    parser.add_argument("--pause-on-replan", action="store_true", default=None, help="Hold S1 still during handoff-triggered S2 replanning so O_g == O_t")
+    parser.add_argument("--temperature", type=float, default=None, help="Override S1 sampling temperature")
+    parser.add_argument("--top-p", type=float, default=None, help="Override S1 nucleus top-p sampling (0..1)")
+    parser.add_argument("--deterministic", action="store_true", default=None, help="Use argmax deterministic S1 action sampling")
+    parser.add_argument("--max-cam-deg", type=float, default=None, help="Clamp per-tick camera pitch/yaw delta in degrees (0 = unclamped)")
+    parser.add_argument("--scan-explore", action="store_true", default=None, help="Use smooth deterministic pan-and-step scan for explore_for instead of ROCKET-3")
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -331,8 +348,19 @@ def main() -> None:
 
     check_engine(skip_confirmation=True)
     torch.cuda.reset_peak_memory_stats()
+    s1_cfg = cfg["system1"]
+    pause_on_replan = bool(s1_cfg.get("pause_on_replan", False)) if args.pause_on_replan is None else args.pause_on_replan
+    max_cam_deg = float(s1_cfg.get("max_cam_deg", 0.0)) if args.max_cam_deg is None else args.max_cam_deg
+    scan_explore = bool(s1_cfg.get("scan_explore", False)) if args.scan_explore is None else args.scan_explore
     backend_name, agent = build_agent(
-        cfg, args.backend, args.checkpoint, cache_goal_encoding=not args.no_goal_cache
+        cfg,
+        args.backend,
+        args.checkpoint,
+        cache_goal_encoding=not args.no_goal_cache,
+        reset_mem_override=args.reset_mem_on_goal,
+        temperature_override=args.temperature,
+        top_p_override=args.top_p,
+        deterministic_override=args.deterministic,
     )
 
     print(
@@ -444,6 +472,13 @@ def main() -> None:
     stage_s1_ms: list[float] = []
     stage_sim_ms: list[float] = []
     stage_harness_ms: list[float] = []
+    cam_pitch_abs: list[float] = []
+    cam_yaw_abs: list[float] = []
+    cam_whips_ge20 = 0
+    paused_ticks = 0
+    scan_ticks = 0
+    waiting_for_handoff_replan = pause_on_replan
+    replan_wait_start_tick = 0
     subtask_switches = 0
     tool_calls = 0
     handoff_counts: dict[str, int] = {}
@@ -481,6 +516,7 @@ def main() -> None:
             # Consume any new System 2 decision (non-blocking)
             dec_item = bridge.consume_decision()
             if dec_item is not None:
+                waiting_for_handoff_replan = False
                 dec, dec_frame = dec_item
                 if dec.target_point_yx is not None or dec.target_bbox_yxyx is not None:
                     pointing_calls += 1
@@ -581,9 +617,26 @@ def main() -> None:
                     flush=True,
                 )
 
-            # System 1 forward pass
+            # System 1 forward pass (or hold-still during handoff replan / smooth scan during explore_for)
             t_s1_0 = time.perf_counter()
-            action, policy_ctx = agent.act(obs)
+            if waiting_for_handoff_replan and pause_on_replan and (tick - replan_wait_start_tick) < 90:
+                env_action = sim.env.action_space.no_op()
+                policy_ctx = PolicyContext()
+                paused_ticks += 1
+            elif scan_explore and active_subtask_id == "explore_for":
+                env_action = sim.env.action_space.no_op()
+                # Smooth active-perception scan: gentle yaw pan + forward step (4 deg/tick = 80 deg/s)
+                env_action["camera"] = np.array([0.0, 4.0], dtype=np.float32)
+                if (tick - subtask_start_tick) % 40 >= 22:
+                    env_action["forward"] = 1
+                policy_ctx = PolicyContext()
+                scan_ticks += 1
+            else:
+                action, policy_ctx = agent.act(obs)
+                env_action = sim.agent_action_to_env_action(action)
+                if max_cam_deg > 0.0 and "camera" in env_action:
+                    cam = np.asarray(env_action["camera"], dtype=np.float32)
+                    env_action["camera"] = np.clip(cam, -max_cam_deg, max_cam_deg)
             t_s1_1 = time.perf_counter()
             stage_s1_ms.append((t_s1_1 - t_s1_0) * 1e3)
             if policy_ctx.visibility is not None:
@@ -591,7 +644,15 @@ def main() -> None:
             if policy_ctx.value is not None:
                 val_samples.append(policy_ctx.value)
 
-            env_action = sim.agent_action_to_env_action(action)
+            if "camera" in env_action:
+                cam_arr = np.asarray(env_action["camera"], dtype=np.float32).reshape(-1)
+                if cam_arr.size >= 2:
+                    dp, dy = abs(float(cam_arr[0])), abs(float(cam_arr[1]))
+                    cam_pitch_abs.append(dp)
+                    cam_yaw_abs.append(dy)
+                    if max(dp, dy) >= 20.0:
+                        cam_whips_ge20 += 1
+
             if mask_enabled:
                 profile = get_subtask(active_subtask_id).action_mask_profile
                 env_action = apply_minecraft_action_mask(env_action, profile, masked_counts)
@@ -642,7 +703,11 @@ def main() -> None:
             if sig.should_handoff:
                 last_handoff_reason = sig.reason
                 handoff_counts[sig.reason] = handoff_counts.get(sig.reason, 0) + 1
+                bridge.update_snapshot(tick, frame, cur_inv_summary, policy_ctx)
                 bridge.request_replan(tick, sig.reason, sig.details)
+                if pause_on_replan:
+                    waiting_for_handoff_replan = True
+                    replan_wait_start_tick = tick
                 print(
                     f"[detector @ tick {tick}] HANDOFF reason={sig.reason} score={sig.score:.2f} details={sig.details}",
                     flush=True,
@@ -741,6 +806,25 @@ def main() -> None:
             "value_mean": round(float(np.mean(val_samples)), 4) if val_samples else None,
             "value_min": round(float(np.min(val_samples)), 4) if val_samples else None,
             "value_max": round(float(np.max(val_samples)), 4) if val_samples else None,
+        },
+        "harness_recipe": {
+            "reset_mem_on_goal": bool(getattr(agent, "reset_memory_on_goal", False)),
+            "pause_on_replan": pause_on_replan,
+            "temperature": getattr(agent, "temperature", 1.0),
+            "top_p": getattr(agent, "top_p", None),
+            "deterministic": bool(getattr(agent, "deterministic", False)),
+            "max_cam_deg": max_cam_deg,
+            "poll_interval_sec": poll_interval,
+            "scan_explore": scan_explore,
+            "paused_ticks": paused_ticks,
+            "scan_ticks": scan_ticks,
+        },
+        "camera_stability": {
+            "yaw_abs_mean_deg": round(float(np.mean(cam_yaw_abs)), 2) if cam_yaw_abs else 0.0,
+            "yaw_abs_p95_deg": round(float(np.percentile(cam_yaw_abs, 95)), 2) if cam_yaw_abs else 0.0,
+            "yaw_abs_max_deg": round(float(np.max(cam_yaw_abs)), 2) if cam_yaw_abs else 0.0,
+            "pitch_abs_mean_deg": round(float(np.mean(cam_pitch_abs)), 2) if cam_pitch_abs else 0.0,
+            "whips_ge20_deg": cam_whips_ge20,
         },
         "displacement": {
             "net_xz_m": net_disp_m,
