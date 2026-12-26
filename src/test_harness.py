@@ -256,16 +256,17 @@ class TestGeometry3D(unittest.TestCase):
 
 
 class TestTableRequirement(unittest.TestCase):
-    def test_wooden_pickaxe_requires_placed_table_nearby(self) -> None:
-        fake_info = {
+    def test_wooden_pickaxe_requires_table_in_inventory(self) -> None:
+        no_table = {"inventory": {0: {"type": "oak_planks", "quantity": 6}, 1: {"type": "stick", "quantity": 4}}}
+        with_table = {
             "inventory": {
                 0: {"type": "oak_planks", "quantity": 6},
                 1: {"type": "stick", "quantity": 4},
                 2: {"type": "crafting_table", "quantity": 1},
             }
         }
-        self.assertNotIn("craft:wooden_pickaxe", list_craftable_commands(fake_info, table_nearby=False))
-        self.assertIn("craft:wooden_pickaxe", list_craftable_commands(fake_info, table_nearby=True))
+        self.assertNotIn("craft:wooden_pickaxe", list_craftable_commands(no_table))
+        self.assertIn("craft:wooden_pickaxe", list_craftable_commands(with_table))
 
 
 if __name__ == "__main__":

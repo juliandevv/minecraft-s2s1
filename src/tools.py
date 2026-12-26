@@ -150,7 +150,6 @@ def execute_fallback_command(
     command: str,
     obs: dict[str, Any],
     info: dict[str, Any],
-    table_nearby: bool = False,
 ) -> tuple[bool, str, dict[str, Any], dict[str, Any]]:
     """Execute a deterministic fallback command from System 2.
 
@@ -168,15 +167,8 @@ def execute_fallback_command(
             return False, f"Unknown recipe '{recipe_name}' (valid: {', '.join(RECIPES)})", obs, info
 
         counts = inventory_counts(info)
-        if recipe.requires_table and not table_nearby:
-            if counts.get("crafting_table", 0) > 0:
-                return (
-                    False,
-                    f"Cannot craft {recipe_name}: crafting_table is in inventory — equip:crafting_table and place_block on the ground first",
-                    obs,
-                    info,
-                )
-            return False, f"Cannot craft {recipe_name}: craft and place a crafting_table nearby first", obs, info
+        if recipe.requires_table and counts.get("crafting_table", 0) <= 0:
+            return False, f"Cannot craft {recipe_name}: need crafting_table in inventory first", obs, info
 
         deductions: list[tuple[str, int]] = []
         working_counts = counts.copy()
@@ -232,12 +224,12 @@ def execute_fallback_command(
     return False, f"Unsupported fallback_command '{command}'", obs, info
 
 
-def list_craftable_commands(info: dict[str, Any], table_nearby: bool = False) -> list[str]:
+def list_craftable_commands(info: dict[str, Any]) -> list[str]:
     """Return ``craft:<name>`` commands currently satisfiable from ground-truth inventory."""
     counts = inventory_counts(info)
     craftable: list[str] = []
     for name, recipe in RECIPES.items():
-        if recipe.requires_table and not table_nearby:
+        if recipe.requires_table and counts.get("crafting_table", 0) <= 0:
             continue
         working = counts.copy()
         ok = True

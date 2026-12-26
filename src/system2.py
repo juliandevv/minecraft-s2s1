@@ -421,8 +421,6 @@ class SpatialSystem2Orchestrator:
             f"2. Check ground-truth inventory & craftable recipes against ALL parts of the objective. As soon as a needed "
             f"recipe appears in 'Craftable right now' (e.g. craft:planks, craft:sticks, craft:crafting_table, "
             f"craft:wooden_pickaxe, craft:stone_pickaxe), emit that fallback_command immediately — never repeat a failed craft! "
-            f"IMPORTANT: Crafting pickaxes REQUIRES a placed crafting_table nearby (table_nearby=True). After craft:crafting_table, "
-            f"call fallback_command='equip:crafting_table' with subtask_id='place_block' pointing at nearby ground to place it! "
             f"Always equip:wooden_pickaxe BEFORE mining stone.\n"
             f"3. Choose the next subtask_id from the catalog and matching interaction_type.\n"
             f"4. For target-directed subtasks (acquire_resource, approach_target, hunt_target, interact_target, explore_for), "
