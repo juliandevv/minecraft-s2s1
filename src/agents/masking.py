@@ -17,9 +17,9 @@ def resize_rgb(frame_rgb: np.ndarray, out_size: tuple[int, int] = (224, 224)) ->
     """Resize an ``(H, W, 3)`` RGB ``uint8`` image to ``(out_h, out_w, 3)``."""
     out_h, out_w = out_size
     if frame_rgb.shape[0] == out_h and frame_rgb.shape[1] == out_w and frame_rgb.dtype == np.uint8:
-        return np.ascontiguousarray(frame_rgb)
+        return np.array(frame_rgb, dtype=np.uint8, copy=True)
     img = Image.fromarray(np.asarray(frame_rgb, dtype=np.uint8)).resize((out_w, out_h), Image.BILINEAR)
-    return np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+    return np.array(img, dtype=np.uint8, copy=True)
 
 
 def resize_mask(mask: np.ndarray, out_size: tuple[int, int] = (224, 224)) -> np.ndarray:
@@ -27,9 +27,9 @@ def resize_mask(mask: np.ndarray, out_size: tuple[int, int] = (224, 224)) -> np.
     out_h, out_w = out_size
     bin_mask = (np.asarray(mask) > 0).astype(np.uint8)
     if bin_mask.shape[0] == out_h and bin_mask.shape[1] == out_w:
-        return np.ascontiguousarray(bin_mask)
+        return np.array(bin_mask, dtype=np.uint8, copy=True)
     img = Image.fromarray(bin_mask * 255).resize((out_w, out_h), Image.NEAREST)
-    return np.ascontiguousarray((np.asarray(img) > 0).astype(np.uint8))
+    return np.array((np.asarray(img) > 0).astype(np.uint8), dtype=np.uint8, copy=True)
 
 
 def _clamp_norm(v: float) -> float:

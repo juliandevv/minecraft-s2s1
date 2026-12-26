@@ -78,6 +78,8 @@ class StateDetector:
         self._vis_low_streak: int = 0
         self._vis_peak: float = 0.0
         self._vis_drop_streak: int = 0
+        self._completion_fired: bool = False
+        self._budget_fired: bool = False
 
     def reset_subtask(
         self,
@@ -99,6 +101,8 @@ class StateDetector:
         self._vis_low_streak = 0
         self._vis_peak = 0.0
         self._vis_drop_streak = 0
+        self._completion_fired = False
+        self._budget_fired = False
 
     def current_displacement(self) -> float:
         if len(self._poses) < 2:
@@ -145,8 +149,9 @@ class StateDetector:
                 while len(self._val_history) > 2 and (tick - self._val_history[0][0]) > self.cfg.value_window_ticks:
                     self._val_history.popleft()
 
-        # 1. Completion trigger: inventory gain during acquisition/hunting
-        if inv_gained and self.subtask_id in ("acquire_resource", "hunt_target"):
+        # 1. Completion trigger: inventory gain during acquisition/hunting (fires once per subtask)
+        if inv_gained and not self._completion_fired and self.subtask_id in ("acquire_resource", "hunt_target"):
+            self._completion_fired = True
             self.last_handoff_tick = tick
             return HandoffSignal(
                 should_handoff=True,
@@ -155,8 +160,9 @@ class StateDetector:
                 details={"gains": gains, "elapsed": elapsed},
             )
 
-        # 2. Budget expiry
-        if elapsed >= self.budget_ticks:
+        # 2. Budget expiry (fires once per subtask)
+        if elapsed >= self.budget_ticks and not self._budget_fired:
+            self._budget_fired = True
             self.last_handoff_tick = tick
             return HandoffSignal(
                 should_handoff=True,

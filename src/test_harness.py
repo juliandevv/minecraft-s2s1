@@ -153,6 +153,9 @@ class TestStateDetector(unittest.TestCase):
         self.assertIsInstance(sig, HandoffSignal)
         self.assertTrue(sig.should_handoff)
         self.assertEqual(sig.reason, "inventory_gain")
+        # Must not re-trigger on subsequent ticks while System 2 is in flight
+        sig2 = det.update(StepObservation(tick=11, position_xyz=(0, 64, 0), inventory_counts={"oak_log": 1}))
+        self.assertFalse(sig2.should_handoff)
 
     def test_budget_expiry(self) -> None:
         det = StateDetector()
