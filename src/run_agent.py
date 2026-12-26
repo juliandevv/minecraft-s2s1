@@ -801,9 +801,9 @@ def main() -> None:
                         inv_delta=inv_delta,
                         displacement_m=detector.current_displacement(),
                     )
+                    _, cur_hint_for_plan = bridge.get_directive()
                     with bridge.lock:
                         memory.add_record(rec)
-                        _, cur_hint_for_plan = bridge.get_directive()
                         memory.plan_state.record_subtask_outcome(rec, pos_xyz=cur_pos, target_hint=cur_hint_for_plan)
                         memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
 
