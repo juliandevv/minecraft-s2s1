@@ -35,16 +35,11 @@ max_records = 8
 max_landmarks = 6
 
 [detector]
-pose_window_ticks = 80         # 4.0s at 20 Hz
-min_displacement_m = 1.0
-attack_window_ticks = 60       # 3.0s at 20 Hz
-attack_rate_threshold = 0.85
+# Minimal policy-coupled handoffs (inventory_gain, budget_expired, visibility_drop/lost)
 vis_low_threshold = 0.15
 vis_low_ticks = 50             # 2.5s sustained low visibility
 vis_drop_delta = 0.45
 vis_drop_sustain_ticks = 12
-value_window_ticks = 80
-value_stagnation_eps = 0.05
 cooldown_ticks = 40
 min_ticks_before_failure = 40
 min_inv_gain_for_handoff = 3   # let S1 harvest a 2-3 block cluster before interrupting; visibility_drop wakes S2 early if cluster empties

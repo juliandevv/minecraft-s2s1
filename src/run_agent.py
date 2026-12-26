@@ -417,16 +417,10 @@ def main() -> None:
 
     detector = StateDetector(
         DetectorConfig(
-            pose_window_ticks=int(det_cfg_raw.get("pose_window_ticks", 80)),
-            min_displacement_m=float(det_cfg_raw.get("min_displacement_m", 1.0)),
-            attack_window_ticks=int(det_cfg_raw.get("attack_window_ticks", 60)),
-            attack_rate_threshold=float(det_cfg_raw.get("attack_rate_threshold", 0.85)),
             vis_low_threshold=float(det_cfg_raw.get("vis_low_threshold", 0.15)),
             vis_low_ticks=int(det_cfg_raw.get("vis_low_ticks", 50)),
             vis_drop_delta=float(det_cfg_raw.get("vis_drop_delta", 0.45)),
             vis_drop_sustain_ticks=int(det_cfg_raw.get("vis_drop_sustain_ticks", 12)),
-            value_window_ticks=int(det_cfg_raw.get("value_window_ticks", 80)),
-            value_stagnation_eps=float(det_cfg_raw.get("value_stagnation_eps", 0.05)),
             cooldown_ticks=int(det_cfg_raw.get("cooldown_ticks", 40)),
             min_ticks_before_failure=int(det_cfg_raw.get("min_ticks_before_failure", 40)),
             min_inv_gain_for_handoff=int(det_cfg_raw.get("min_inv_gain_for_handoff", 1)),

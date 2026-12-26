@@ -165,32 +165,19 @@ class TestStateDetector(unittest.TestCase):
         self.assertTrue(sig.should_handoff)
         self.assertEqual(sig.reason, "budget_expired")
 
-    def test_attack_lock_in(self) -> None:
-        cfg = DetectorConfig(attack_window_ticks=40, min_ticks_before_failure=30, pose_window_ticks=120)
-        det = StateDetector(cfg)
-        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=200, initial_inventory={})
-        triggered = None
-        for t in range(50):
-            sig = det.update(StepObservation(tick=t, position_xyz=(t * 0.1, 64, 0), inventory_counts={}, attack_active=True))
-            if sig.should_handoff:
-                triggered = sig
-                break
-        self.assertIsNotNone(triggered)
-        self.assertEqual(triggered.reason, "attack_lock_in")
+    def test_multi_block_inventory_gain(self) -> None:
+        det = StateDetector(DetectorConfig(min_inv_gain_for_handoff=3))
+        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=250, initial_inventory={"oak_log": 0})
+        self.assertFalse(det.update(StepObservation(tick=20, inventory_counts={"oak_log": 1})).should_handoff)
+        self.assertFalse(det.update(StepObservation(tick=40, inventory_counts={"oak_log": 2})).should_handoff)
+        sig = det.update(StepObservation(tick=60, inventory_counts={"oak_log": 3}))
+        self.assertTrue(sig.should_handoff)
+        self.assertEqual(sig.reason, "inventory_gain")
 
-    def test_engaged_mining_suppresses_false_attack_and_pose_stall(self) -> None:
-        det = StateDetector(
-            DetectorConfig(
-                attack_window_ticks=40,
-                pose_window_ticks=40,
-                min_ticks_before_failure=10,
-                cooldown_ticks=10,
-            )
-        )
-        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=250, initial_inventory={}, has_target_mask=True)
-        # Actively mining a clearly visible target (vis=0.95, val=+1.0) while standing still for 60 ticks
-        # must NOT falsely fire attack_lock_in or pose_stall.
-        for t in range(1, 65):
+    def test_stationary_mining_does_not_falsely_handoff(self) -> None:
+        det = StateDetector(DetectorConfig(min_ticks_before_failure=10, cooldown_ticks=10))
+        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=200, initial_inventory={}, has_target_mask=True)
+        for t in range(1, 120):
             sig = det.update(
                 StepObservation(
                     tick=t,
@@ -202,21 +189,8 @@ class TestStateDetector(unittest.TestCase):
             )
             self.assertFalse(sig.should_handoff, f"Unexpected handoff at tick {t}: {sig}")
 
-    def test_pose_stall(self) -> None:
-        cfg = DetectorConfig(pose_window_ticks=50, min_displacement_m=1.0, min_ticks_before_failure=30)
-        det = StateDetector(cfg)
-        det.reset_subtask(tick=0, subtask_id="explore_for", budget_ticks=200, initial_inventory={})
-        triggered = None
-        for t in range(60):
-            sig = det.update(StepObservation(tick=t, position_xyz=(0.1, 64.0, 0.1), inventory_counts={}))
-            if sig.should_handoff:
-                triggered = sig
-                break
-        self.assertIsNotNone(triggered)
-        self.assertEqual(triggered.reason, "pose_stall")
-
     def test_visibility_lost(self) -> None:
-        cfg = DetectorConfig(vis_low_threshold=0.15, vis_low_ticks=20, min_ticks_before_failure=15, pose_window_ticks=120)
+        cfg = DetectorConfig(vis_low_threshold=0.15, vis_low_ticks=20, min_ticks_before_failure=15)
         det = StateDetector(cfg)
         det.reset_subtask(tick=0, subtask_id="approach_target", budget_ticks=200, initial_inventory={}, has_target_mask=True)
         triggered = None
@@ -226,7 +200,7 @@ class TestStateDetector(unittest.TestCase):
                     tick=t,
                     position_xyz=(t * 0.2, 64.0, 0.0),
                     inventory_counts={},
-                    policy_ctx=PolicyContext(value=0.5 + t * 0.01, visibility=0.05),
+                    policy_ctx=PolicyContext(value=0.5, visibility=0.05),
                 )
             )
             if sig.should_handoff:
@@ -235,30 +209,25 @@ class TestStateDetector(unittest.TestCase):
         self.assertIsNotNone(triggered)
         self.assertEqual(triggered.reason, "visibility_lost")
 
-    def test_value_stagnation(self) -> None:
-        cfg = DetectorConfig(
-            value_window_ticks=40,
-            value_stagnation_eps=0.05,
-            min_ticks_before_failure=30,
-            pose_window_ticks=200,
-        )
+    def test_visibility_drop(self) -> None:
+        cfg = DetectorConfig(vis_drop_delta=0.45, vis_drop_sustain_ticks=10, min_ticks_before_failure=10)
         det = StateDetector(cfg)
-        det.reset_subtask(tick=0, subtask_id="approach_target", budget_ticks=200, initial_inventory={}, has_target_mask=False)
+        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=200, initial_inventory={}, has_target_mask=True)
         triggered = None
-        for t in range(50):
+        for t in range(30):
+            vis = 0.95 if t < 10 else 0.20
             sig = det.update(
                 StepObservation(
                     tick=t,
-                    position_xyz=(0.0, 64.0, 0.0),
                     inventory_counts={},
-                    policy_ctx=PolicyContext(value=0.42, visibility=0.8),
+                    policy_ctx=PolicyContext(value=0.5, visibility=vis),
                 )
             )
             if sig.should_handoff:
                 triggered = sig
                 break
         self.assertIsNotNone(triggered)
-        self.assertEqual(triggered.reason, "value_stagnation")
+        self.assertEqual(triggered.reason, "visibility_drop")
 
 
 if __name__ == "__main__":
