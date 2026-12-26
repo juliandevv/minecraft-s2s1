@@ -138,13 +138,10 @@ def _run_cmd(sim: Any, cmd: str, settle_ticks: int = 3) -> tuple[dict[str, Any],
 
 def _select_hotbar_slot(sim: Any, slot_1_to_9: int) -> tuple[dict[str, Any], dict[str, Any]]:
     """Press hotbar key 1..9 for one tick to select that hotbar slot."""
-    env_action = sim.env.action_space.no_op()
+    env_action = sim.env.noop_action()
     env_action[f"hotbar.{slot_1_to_9}"] = 1
-    if sim.action_type == "agent":
-        agent_action = sim.env_action_to_agent_action(env_action)
-        obs, _r, _term, _trunc, info = sim.step(agent_action)
-    else:
-        obs, _r, _term, _trunc, info = sim.step(env_action)
+    raw_obs, _r, _done, raw_info = sim.env.step(env_action)
+    obs, info = sim._wrap_obs_info(raw_obs, raw_info)
     return obs, info
 
 
