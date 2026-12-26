@@ -112,7 +112,12 @@ class SharedBridge:
     def trigger_stall(self, tick: int, score: float) -> None:
         with self.lock:
             self.stall_pending = True
-            self.events.append({"tick": tick, "type": "stall_watchdog", "ssim": round(score, 4)})
+            self.history.append(
+                f"tick {tick}: STALL watchdog fired (SSIM={score:.3f}) while running '{self.current_skill}' — pick a DIFFERENT skill!"
+            )
+            self.events.append(
+                {"tick": tick, "type": "stall_watchdog", "ssim": round(score, 4), "skill": self.current_skill}
+            )
         self.replan_event.set()
 
     def push_history(self, entry: str) -> None:
@@ -306,6 +311,7 @@ def main() -> None:
     tool_calls = 0
     stall_triggers = 0
     current_skill = initial_skill
+    last_ssim: float | None = None
     peak_smi_mb = get_nvidia_smi_mem_mb() or 0
 
     try:
@@ -326,13 +332,30 @@ def main() -> None:
                 if wd_enabled and tick % 10 == 0:
                     thumb = to_gray_thumb(frame)
                     thumb_ring.append((tick, thumb))
-                    if len(thumb_ring) >= 2 and (tick - thumb_ring[0][0]) >= wd_window_ticks and (tick - last_stall_tick) >= wd_window_ticks:
+                    if len(thumb_ring) >= 2 and (tick - thumb_ring[0][0]) >= wd_window_ticks:
                         score = float(ssim(thumb_ring[0][1], thumb))
-                        if score >= wd_thresh:
+                        last_ssim = score
+                        if score >= wd_thresh and (tick - last_stall_tick) >= wd_window_ticks:
                             stall_triggers += 1
                             last_stall_tick = tick
+                            if args.reset_memory_on_switch:
+                                memory = model.initial_state(condition, batch_size=1)
                             bridge.trigger_stall(tick, score)
                             print(f"[watchdog @ tick {tick}] STALL detected (SSIM={score:.4f} >= {wd_thresh})", flush=True)
+
+                # Log periodic state snapshot for HUD overlay (every 20 ticks = 1s)
+                if tick % 20 == 0:
+                    recent_window = tick_dts[-20:] if tick_dts else [0.05]
+                    recent_hz = len(recent_window) / max(1e-6, sum(recent_window))
+                    with bridge.lock:
+                        bridge.events.append({
+                            "tick": tick,
+                            "type": "state",
+                            "skill": current_skill,
+                            "inv": summarize_inventory(info),
+                            "hz": round(recent_hz, 1),
+                            "ssim": round(last_ssim, 3) if last_ssim is not None else None,
+                        })
 
                 # Non-blocking check for new System 2 decision
                 dec = bridge.consume_decision()
@@ -413,6 +436,8 @@ def main() -> None:
         "config": str(args.config),
         "goal": args.goal,
         "s2_model": s2_cfg["model"],
+        "tools_enabled": not args.no_tools,
+        "reset_memory_on_switch": args.reset_memory_on_switch,
         "ticks_completed": len(tick_dts),
         "mean_hz": round(mean_hz, 2),
         "mean_tick_ms": round(mean_tick_ms, 2),
