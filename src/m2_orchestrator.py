@@ -199,6 +199,8 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default="CraftJarvis/MineStudio_STEVE-1.official")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/m2"))
     parser.add_argument("--run-record", type=Path, default=None)
+    parser.add_argument("--no-tools", action="store_true", help="Disable custom fallback_command tools (pure S2<->S1 test)")
+    parser.add_argument("--reset-memory-on-switch", action="store_true", help="Reset STEVE-1 recurrent memory when skill changes")
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -226,6 +228,7 @@ def main() -> None:
         media_resolution=s2_cfg.get("media_resolution", "medium"),
         thinking_level=s2_cfg.get("thinking_level", "minimal"),
         frame_max_dim=int(s2_cfg.get("frame_max_dim", 512)),
+        enable_tools=not args.no_tools,
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -334,7 +337,7 @@ def main() -> None:
                 # Non-blocking check for new System 2 decision
                 dec = bridge.consume_decision()
                 if dec is not None:
-                    if dec.fallback_command:
+                    if dec.fallback_command and not args.no_tools:
                         ok, msg, obs, info = execute_fallback_command(sim, dec.fallback_command, obs, info)
                         tool_calls += 1
                         bridge.push_history(f"tick {tick}: tool {dec.fallback_command} -> {'OK' if ok else 'FAIL'} ({msg})")
@@ -345,10 +348,13 @@ def main() -> None:
                     if dec.skill_prompt != current_skill:
                         current_skill = dec.skill_prompt
                         condition = get_condition(current_skill)
+                        if args.reset_memory_on_switch:
+                            memory = model.initial_state(condition, batch_size=1)
                         skill_switches += 1
                         with bridge.lock:
                             bridge.current_skill = current_skill
                         bridge.push_history(f"tick {tick}: switched skill -> '{current_skill}'")
+                        print(f"[switch @ tick {tick}] -> {current_skill!r} (reset_mem={args.reset_memory_on_switch})", flush=True)
 
                 # System 1 (STEVE-1) forward pass
                 img_t = torch.from_numpy(obs["image"]).to(device=device, non_blocking=True).unsqueeze(0).unsqueeze(0)

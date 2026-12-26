@@ -76,6 +76,7 @@ class System2Orchestrator:
         media_resolution: str = "medium",
         thinking_level: str = "minimal",
         frame_max_dim: int = 512,
+        enable_tools: bool = True,
         env_file: str | None = ".env",
     ) -> None:
         if env_file and os.path.exists(env_file):
@@ -92,6 +93,7 @@ class System2Orchestrator:
         self.media_resolution = media_resolution.upper()
         self.thinking_level = thinking_level.upper()
         self.frame_max_dim = frame_max_dim
+        self.enable_tools = enable_tools
         self.stats = System2Stats()
         self.backoff_until = 0.0
         self._consecutive_429 = 0
@@ -141,6 +143,12 @@ class System2Orchestrator:
             if stalled
             else ""
         )
+        tool_section = (
+            f"Optional fallback_command (use ONLY when crafting or equipping is needed, otherwise null):\n"
+            f"{ALLOWED_FALLBACK_HELP}\n"
+            if self.enable_tools
+            else "Always set fallback_command to null (no custom tools are enabled in this test).\n"
+        )
         return (
             f"You are the System 2 high-level planner for a Minecraft survival agent.\n"
             f"Overall objective: {goal}\n"
@@ -150,8 +158,7 @@ class System2Orchestrator:
             f"{stall_note}\n"
             f"Choose the next sub-goal strictly from this allowed skill menu:\n"
             f"[{skills_str}]\n\n"
-            f"Optional fallback_command (use ONLY when crafting or equipping is needed, otherwise null):\n"
-            f"{ALLOWED_FALLBACK_HELP}\n"
+            f"{tool_section}"
             f"Return valid JSON matching the schema."
         )
 
