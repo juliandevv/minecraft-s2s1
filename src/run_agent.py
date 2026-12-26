@@ -36,7 +36,13 @@ from harness.geometry import CameraPose, reproject_norm_point
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, PolicyContext
 from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord, make_landmark_thumb
 from harness.subtasks import SUBTASK_CATALOG, get_subtask
-from system2 import SpatialSystem2Decision, SpatialSystem2Orchestrator
+from local_s2 import LocalTacticalS2
+from system2 import (
+    SpatialSystem2Decision,
+    SpatialSystem2Orchestrator,
+    StrategicSystem3Decision,
+    StrategicSystem3Orchestrator,
+)
 
 try:
     import tomllib
@@ -82,6 +88,7 @@ class HarnessBridge:
     def __init__(self, memory: StructuredMemory) -> None:
         self.lock = threading.Lock()
         self.replan_event = threading.Event()
+        self.s3_replan_event = threading.Event()
         self.stop_event = threading.Event()
 
         self.memory = memory
@@ -95,8 +102,12 @@ class HarnessBridge:
         self.latest_proprioception: str = ""
         self.latest_policy_summary: str = ""
         self.pending_reason: str = "init"
+        self.s3_pending_reason: str = "init"
+        self.current_directive: str = ""
+        self.current_target_hint: str = ""
 
         self.pending_decision: tuple[SpatialSystem2Decision, np.ndarray, CameraPose | None] | None = None
+        self.pending_s3_decision: StrategicSystem3Decision | None = None
         self.events: list[dict[str, Any]] = []
 
     def update_snapshot(
@@ -180,6 +191,163 @@ class HarnessBridge:
             item = self.pending_decision
             self.pending_decision = None
             return item
+
+    def set_directive(self, directive: str, target_hint: str = "") -> None:
+        with self.lock:
+            self.current_directive = directive
+            self.current_target_hint = target_hint
+
+    def get_directive(self) -> tuple[str, str]:
+        with self.lock:
+            return self.current_directive, self.current_target_hint
+
+    def request_s3_replan(self, tick: int, reason: str) -> None:
+        with self.lock:
+            self.s3_pending_reason = reason
+            self.events.append({"tick": tick, "type": "s3_trigger", "reason": reason})
+        self.s3_replan_event.set()
+
+    def read_for_s3(self) -> tuple[int, np.ndarray | None, str, str, str, str, str, str]:
+        with self.lock:
+            frame = None if self.latest_frame is None else self.latest_frame.copy()
+            reason = self.s3_pending_reason
+            self.s3_pending_reason = "poll"
+            return (
+                self.current_tick,
+                frame,
+                self.current_directive,
+                self.latest_inv_summary,
+                self.latest_craftable,
+                self.latest_proprioception,
+                self.memory.format_for_planner(current_pose=self.latest_pose),
+                reason,
+            )
+
+    def post_s3_decision(
+        self,
+        tick: int,
+        decision: StrategicSystem3Decision | None,
+        meta: dict[str, Any],
+        reason: str,
+    ) -> None:
+        with self.lock:
+            evt: dict[str, Any] = {"tick": tick, "type": "s3_call", "trigger": reason, **meta}
+            if decision is not None:
+                evt["decision"] = decision.model_dump()
+                self.pending_s3_decision = decision
+            self.events.append(evt)
+
+    def consume_s3_decision(self) -> StrategicSystem3Decision | None:
+        with self.lock:
+            dec = self.pending_s3_decision
+            self.pending_s3_decision = None
+            return dec
+
+
+def local_s2_worker_loop(
+    bridge: HarnessBridge,
+    local_s2: LocalTacticalS2,
+    goal: str,
+    poll_interval_sec: float,
+) -> None:
+    while not bridge.stop_event.is_set():
+        bridge.replan_event.wait(timeout=poll_interval_sec)
+        bridge.replan_event.clear()
+        if bridge.stop_event.is_set():
+            break
+
+        (
+            tick,
+            frame,
+            pose,
+            _hist_frames,
+            inv_summary,
+            _craftable_text,
+            proprio_text,
+            memory_text,
+            reason,
+            ticks_on_subtask,
+            policy_summary,
+        ) = bridge.read_for_s2()
+        if frame is None:
+            continue
+
+        directive, target_hint = bridge.get_directive()
+        eff_directive = directive or goal
+        decision, meta = local_s2.decide(
+            frame_rgb=frame,
+            directive=eff_directive,
+            target_hint=target_hint,
+            inventory_summary=inv_summary,
+            memory_text=memory_text,
+            handoff_reason=reason,
+            ticks_on_subtask=ticks_on_subtask,
+            policy_summary=policy_summary,
+            proprioception_text=proprio_text,
+        )
+        bridge.post_decision(tick, decision, frame, pose, meta, reason)
+        if decision is not None:
+            if meta.get("needs_s3"):
+                bridge.request_s3_replan(tick, "s2_escalate")
+            print(
+                f"[local-s2 @ tick {tick}] trigger={reason} subtask={decision.subtask_id} "
+                f"int={decision.interaction_type} target={decision.target_label!r} "
+                f"pt_yx={decision.target_point_yx} (raw_xy={meta.get('raw_point_xy')}) "
+                f"prev={decision.prev_outcome} needs_s3={meta.get('needs_s3')} "
+                f"({meta.get('latency_ms')} ms, tok={meta.get('input_tokens')}/{meta.get('output_tokens')}) "
+                f"| {decision.observation}",
+                flush=True,
+            )
+        else:
+            print(f"[local-s2 @ tick {tick}] ERROR: {meta}", flush=True)
+
+
+def s3_worker_loop(
+    bridge: HarnessBridge,
+    s3: StrategicSystem3Orchestrator,
+    goal: str,
+    poll_interval_sec: float,
+) -> None:
+    while not bridge.stop_event.is_set():
+        bridge.s3_replan_event.wait(timeout=poll_interval_sec)
+        bridge.s3_replan_event.clear()
+        if bridge.stop_event.is_set():
+            break
+
+        (
+            tick,
+            frame,
+            current_directive,
+            inv_summary,
+            craftable_text,
+            proprio_text,
+            memory_text,
+            reason,
+        ) = bridge.read_for_s3()
+        if frame is None:
+            continue
+
+        decision, meta = s3.decide(
+            frame_rgb=frame,
+            goal=goal,
+            current_directive=current_directive or goal,
+            inventory_summary=inv_summary,
+            memory_text=memory_text,
+            trigger_reason=reason,
+            craftable_text=craftable_text,
+            proprioception_text=proprio_text,
+        )
+        bridge.post_s3_decision(tick, decision, meta, reason)
+        if decision is not None:
+            print(
+                f"[s3 @ tick {tick}] trigger={reason} directive={decision.tactical_directive!r} "
+                f"hint={decision.target_hint!r} cmds={decision.fallback_commands} "
+                f"done={decision.goal_complete} ({meta.get('latency_ms')} ms, "
+                f"tok={meta.get('input_tokens')}/{meta.get('output_tokens')}) | {decision.observation}",
+                flush=True,
+            )
+        elif meta.get("skipped") != "backoff":
+            print(f"[s3 @ tick {tick}] ERROR: {meta}", flush=True)
 
 
 def s2_worker_loop(
@@ -322,6 +490,7 @@ def main() -> None:
     parser.add_argument("--ego-primitives", action="store_true", default=None, help="Enable ego-centric escape/reposition ('home') primitives (back_up, turn_left/right, level_pitch, look_down)")
     parser.add_argument("--rich-s2", action="store_true", default=None, help="Send 3-frame temporal history + proprioception (pitch/yaw/y/disp) to S2")
     parser.add_argument("--reproject-3d", action="store_true", default=None, help="Re-project S2 2D target point via 3D pinhole ray onto live frame")
+    parser.add_argument("--local-s2-url", type=str, default=None, help="Override local llama-server URL for 3-layer tactical S2")
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -361,14 +530,44 @@ def main() -> None:
         else {k: v for k, v in SUBTASK_CATALOG.items() if not v.is_ego_primitive}
     )
 
-    s2 = SpatialSystem2Orchestrator(
-        model=str(s2_cfg["model"]),
-        subtask_catalog=active_catalog,
-        media_resolution=str(s2_cfg.get("media_resolution", "medium")),
-        thinking_level=str(s2_cfg.get("thinking_level", "minimal")),
-        frame_max_dim=int(s2_cfg.get("frame_max_dim", 512)),
-        enable_tools=not args.no_tools,
-    )
+    local_s2_cfg = cfg.get("system2_local", {})
+    three_layer = bool(local_s2_cfg.get("enabled", False)) or bool(args.local_s2_url)
+    local_s2: LocalTacticalS2 | None = None
+    s3: StrategicSystem3Orchestrator | None = None
+    s2: SpatialSystem2Orchestrator | None = None
+
+    if three_layer:
+        local_url = args.local_s2_url or str(local_s2_cfg.get("base_url", "http://127.0.0.1:8080"))
+        local_s2 = LocalTacticalS2(
+            base_url=local_url,
+            model=str(local_s2_cfg.get("model", "Qwen3VL-4B-Instruct-Q4_K_M")),
+            subtask_catalog=active_catalog,
+            frame_max_dim=int(local_s2_cfg.get("frame_max_dim", 512)),
+            jpeg_quality=int(local_s2_cfg.get("jpeg_quality", 80)),
+            max_tokens=int(local_s2_cfg.get("max_tokens", 96)),
+            timeout_sec=float(local_s2_cfg.get("timeout_sec", 10.0)),
+        )
+        if not local_s2.health_check():
+            raise SystemExit(
+                f"3-layer mode enabled, but local llama-server is not healthy at {local_url}/health. "
+                f"Start it first with scripts/start_local_s2.sh."
+            )
+        s3 = StrategicSystem3Orchestrator(
+            model=str(s2_cfg["model"]),
+            media_resolution=str(s2_cfg.get("media_resolution", "medium")),
+            thinking_level=str(s2_cfg.get("thinking_level", "minimal")),
+            frame_max_dim=int(s2_cfg.get("frame_max_dim", 512)),
+            enable_tools=not args.no_tools,
+        )
+    else:
+        s2 = SpatialSystem2Orchestrator(
+            model=str(s2_cfg["model"]),
+            subtask_catalog=active_catalog,
+            media_resolution=str(s2_cfg.get("media_resolution", "medium")),
+            thinking_level=str(s2_cfg.get("thinking_level", "minimal")),
+            frame_max_dim=int(s2_cfg.get("frame_max_dim", 512)),
+            enable_tools=not args.no_tools,
+        )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     run_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -493,13 +692,36 @@ def main() -> None:
     )
 
     poll_interval = float(args.poll_interval if args.poll_interval is not None else s2_cfg.get("poll_interval_sec", 5.0))
-    worker = threading.Thread(
-        target=s2_worker_loop,
-        args=(bridge, s2, args.goal, poll_interval, rich_s2),
-        daemon=True,
-    )
-    worker.start()
-    bridge.request_replan(0, "init")
+    s3_worker: threading.Thread | None = None
+    if three_layer and local_s2 is not None and s3 is not None:
+        bridge.set_directive(args.goal, "")
+        local_poll = float(local_s2_cfg.get("poll_interval_sec", 10.0))
+        worker = threading.Thread(
+            target=local_s2_worker_loop,
+            args=(bridge, local_s2, args.goal, local_poll),
+            daemon=True,
+        )
+        s3_worker = threading.Thread(
+            target=s3_worker_loop,
+            args=(bridge, s3, args.goal, poll_interval),
+            daemon=True,
+        )
+        worker.start()
+        s3_worker.start()
+        bridge.request_s3_replan(0, "init")
+        bridge.request_replan(0, "init")
+    else:
+        assert s2 is not None
+        worker = threading.Thread(
+            target=s2_worker_loop,
+            args=(bridge, s2, args.goal, poll_interval, rich_s2),
+            daemon=True,
+        )
+        worker.start()
+        bridge.request_replan(0, "init")
+
+    last_s3_inv_counts = env.inventory_counts()
+    last_s3_inv_trigger_tick = -1000
 
     active_subtask_id = "explore_for"
     active_target_label = ""
@@ -556,6 +778,52 @@ def main() -> None:
                     total_path_m += step_d
             if cur_pos is not None:
                 last_pos = cur_pos
+
+            # Consume any new System 3 strategic decision (non-blocking, 3-layer mode only)
+            if three_layer:
+                if cur_inv_counts != last_s3_inv_counts and (tick - last_s3_inv_trigger_tick) >= 40:
+                    last_s3_inv_counts = dict(cur_inv_counts)
+                    last_s3_inv_trigger_tick = tick
+                    bridge.update_snapshot(
+                        tick,
+                        frame,
+                        cur_inv_summary,
+                        pose=cur_pose,
+                        craftable_text=_format_craftable(),
+                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                    )
+                    bridge.request_s3_replan(tick, "inventory_change")
+
+                s3_dec = bridge.consume_s3_decision()
+                if s3_dec is not None:
+                    prev_dir, _ = bridge.get_directive()
+                    bridge.set_directive(s3_dec.tactical_directive, s3_dec.target_hint)
+                    any_tool_ok = False
+                    if s3_dec.fallback_commands and not args.no_tools:
+                        for cmd in s3_dec.fallback_commands:
+                            ok, msg = env.execute_tool(cmd)
+                            tool_calls += 1
+                            if ok:
+                                any_tool_ok = True
+                            cur_inv_counts = env.inventory_counts()
+                            cur_inv_summary = env.inventory_summary()
+                            with bridge.lock:
+                                if crafting_memory:
+                                    memory.add_tool_result(tick, cmd, ok, msg)
+                                bridge.events.append({"tick": tick, "type": "tool", "cmd": cmd, "ok": ok, "msg": msg})
+                            print(f"[s3-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
+                        last_s3_inv_counts = dict(cur_inv_counts)
+                        last_s3_inv_trigger_tick = tick
+                    if any_tool_ok or (s3_dec.tactical_directive and s3_dec.tactical_directive != prev_dir):
+                        bridge.update_snapshot(
+                            tick,
+                            frame,
+                            cur_inv_summary,
+                            pose=cur_pose,
+                            craftable_text=_format_craftable(),
+                            proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        )
+                        bridge.request_replan(tick, "s3_directive_update")
 
             # Consume any new System 2 decision (non-blocking)
             dec_item = bridge.consume_decision()
@@ -849,7 +1117,10 @@ def main() -> None:
     finally:
         bridge.stop_event.set()
         bridge.replan_event.set()
+        bridge.s3_replan_event.set()
         worker.join(timeout=5.0)
+        if s3_worker is not None:
+            s3_worker.join(timeout=5.0)
         if stream is not None and container is not None:
             for packet in stream.encode():
                 container.mux(packet)
@@ -950,7 +1221,9 @@ def main() -> None:
             "total_path_m": round(total_path_m, 2),
         },
         "final_inventory": env.inventory_summary(),
-        "s2_stats": s2.stats.summary(),
+        "architecture": "3layer" if three_layer else "2layer",
+        "s2_stats": (local_s2.stats.summary() if (three_layer and local_s2 is not None) else s2.stats.summary()),
+        "s3_stats": (s3.stats.summary() if (three_layer and s3 is not None) else None),
         "video_path": str(video_path),
         "events_path": str(events_path),
     }

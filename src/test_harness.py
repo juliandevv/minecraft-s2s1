@@ -18,6 +18,7 @@ if str(SRC_DIR) not in sys.path:
 
 from adapters.minestudio_adapter import MineStudioAdapter  # noqa: E402
 from agents.masking import generate_goal_mask, resize_mask, resize_rgb  # noqa: E402
+from local_s2 import LocalTacticalS2, build_tactical_json_schema, parse_qwen_point_xy_to_yx  # noqa: E402
 from harness.detector import DetectorConfig, StateDetector, StepObservation  # noqa: E402
 from harness.geometry import CameraPose, reproject_norm_point  # noqa: E402
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, HandoffSignal, PolicyContext  # noqa: E402
@@ -415,6 +416,62 @@ class TestTableRequirement(unittest.TestCase):
         }
         self.assertNotIn("craft:wooden_pickaxe", list_craftable_commands(no_table))
         self.assertIn("craft:wooden_pickaxe", list_craftable_commands(with_table))
+
+
+class TestLocalTacticalS2(unittest.TestCase):
+    def test_qwen_xy_to_yx_swap_and_clamp(self) -> None:
+        self.assertEqual(parse_qwen_point_xy_to_yx([100, 300]), [300, 100])
+        self.assertEqual(parse_qwen_point_xy_to_yx([1200, -50]), [0, 1000])
+        self.assertIsNone(parse_qwen_point_xy_to_yx(None))
+        self.assertIsNone(parse_qwen_point_xy_to_yx([100]))
+
+    def test_tactical_schema_and_mocked_decide(self) -> None:
+        import io
+        import json
+        from unittest import mock
+
+        schema = build_tactical_json_schema(list(SUBTASK_CATALOG.keys()))
+        self.assertIn("acquire_resource", schema["properties"]["subtask_id"]["enum"])
+        self.assertIn("point_2d", schema["required"])
+
+        fake_body = json.dumps({
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "thought": "Birch trunk directly ahead in range.",
+                        "prev_outcome": "succeeded",
+                        "subtask_id": "acquire_resource",
+                        "target_label": "birch_log",
+                        "point_2d": [130, 380],
+                        "needs_s3": False,
+                    })
+                }
+            }],
+            "usage": {"prompt_tokens": 350, "completion_tokens": 52},
+        }).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return fake_body
+
+        s2 = LocalTacticalS2(subtask_catalog=SUBTASK_CATALOG)
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            dec, meta = s2.decide(frame_rgb=frame, directive="Chop birch logs")
+        self.assertIsNotNone(dec)
+        self.assertEqual(dec.subtask_id, "acquire_resource")
+        self.assertEqual(dec.interaction_type, "mine")
+        # Native [x=130, y=380] must be swapped to harness [y=380, x=130]
+        self.assertEqual(dec.target_point_yx, [380, 130])
+        self.assertEqual(meta["raw_point_xy"], [130, 380])
+        self.assertFalse(meta["needs_s3"])
+        self.assertEqual(s2.stats.calls_ok, 1)
 
 
 if __name__ == "__main__":

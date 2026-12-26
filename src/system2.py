@@ -539,3 +539,216 @@ class SpatialSystem2Orchestrator:
                 }
             self.stats.calls_err += 1
             return None, {"error": err_str[:200], "latency_ms": round(dt_ms, 1)}
+
+
+class StrategicSystem3Decision(BaseModel):
+    """Cloud System 3 strategic planner decision for the 3-layer S3 -> S2 -> S1 split."""
+
+    observation: str = Field(
+        description="Brief 1-sentence strategic status of overall objective progression."
+    )
+    tactical_directive: str = Field(
+        description=(
+            "Concrete, actionable 1-sentence immediate directive for local tactical S2 "
+            "(e.g. 'Gather 3-4 wood logs from nearby trees.' or 'Look down, dig through dirt to stone, and mine 3 cobblestone.')."
+        )
+    )
+    target_hint: str = Field(
+        default="",
+        description="Short visual target name for local S2 (e.g. 'tree trunk', 'stone', 'dirt', 'crafting_table').",
+    )
+    fallback_commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional ordered list (0-5) of deterministic crafting/equip commands to execute NOW "
+            "(e.g. ['craft:planks', 'craft:sticks', 'craft:crafting_table', 'craft:wooden_pickaxe', 'equip:wooden_pickaxe'])."
+        ),
+    )
+    goal_complete: bool = Field(
+        default=False,
+        description="True only when all parts of the overall objective are verified complete in inventory.",
+    )
+
+
+class StrategicSystem3Orchestrator:
+    """Async cloud VLM (Gemini) owning long-horizon tech-tree planning & batched crafting."""
+
+    def __init__(
+        self,
+        model: str,
+        media_resolution: str = "medium",
+        thinking_level: str = "minimal",
+        frame_max_dim: int = 512,
+        enable_tools: bool = True,
+        env_file: str | None = ".env",
+    ) -> None:
+        if env_file and os.path.exists(env_file):
+            load_dotenv(env_file)
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY not found in environment or .env")
+
+        from google import genai
+
+        self.client = genai.Client(api_key=api_key)
+        self.model = model
+        self.media_resolution = media_resolution.upper()
+        self.thinking_level = thinking_level.upper()
+        self.frame_max_dim = frame_max_dim
+        self.enable_tools = enable_tools
+        self.stats = System2Stats()
+        self.backoff_until = 0.0
+        self._consecutive_429 = 0
+
+    def _build_config(self) -> Any:
+        from google.genai import types
+
+        res_map = {
+            "LOW": "MEDIA_RESOLUTION_LOW",
+            "MEDIUM": "MEDIA_RESOLUTION_MEDIUM",
+            "HIGH": "MEDIA_RESOLUTION_HIGH",
+        }
+        kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "response_schema": StrategicSystem3Decision,
+            "temperature": 0.2,
+        }
+        res_name = res_map.get(self.media_resolution)
+        if res_name and hasattr(types, "MediaResolution"):
+            kwargs["media_resolution"] = getattr(types.MediaResolution, res_name, res_name)
+
+        if hasattr(types, "ThinkingConfig"):
+            if "2.5" in self.model:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            else:
+                try:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=self.thinking_level)
+                except Exception:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+        return types.GenerateContentConfig(**kwargs)
+
+    def _build_prompt(
+        self,
+        goal: str,
+        current_directive: str,
+        inventory_summary: str,
+        craftable_text: str,
+        memory_text: str,
+        trigger_reason: str,
+        proprioception_text: str = "",
+    ) -> str:
+        tool_section = (
+            f"Allowed deterministic commands for fallback_commands (can chain multiple in order, e.g. craft planks -> sticks -> table -> pickaxe -> equip):\n"
+            f"{ALLOWED_FALLBACK_HELP}\n"
+            if self.enable_tools
+            else "Always return fallback_commands=[].\n"
+        )
+        craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
+        proprio_line = f"Proprioception: {proprioception_text}\n" if proprioception_text else ""
+        return (
+            f"You are the System 3 strategic planner for a Minecraft survival agent.\n"
+            f"A fast local System 2 VLM handles 2D pointing, mining, navigation, and unstuck moves.\n"
+            f"Your job is ONLY: (a) decide the next concrete 1-sentence tactical_directive for local S2, "
+            f"and (b) emit deterministic crafting/equipping fallback_commands whenever materials are ready.\n\n"
+            f"Overall objective: {goal}\n"
+            f"Trigger: {trigger_reason}\n"
+            f"Previous S3 directive: {current_directive}\n"
+            f"Ground-truth inventory: {inventory_summary}\n"
+            f"{craft_line}"
+            f"{proprio_line}"
+            f"{memory_text}\n\n"
+            f"Rules:\n"
+            f"1. Check inventory & craftable recipes against ALL steps of the objective. If materials are ready to craft "
+            f"planks/sticks/crafting_table/wooden_pickaxe/stone_pickaxe or equip a crafted pickaxe, chain the needed commands "
+            f"in fallback_commands in dependency order (remember: 1 log -> 4 planks, 2 planks -> 4 sticks, 4 planks -> crafting_table, "
+            f"3 planks + 2 sticks -> wooden_pickaxe, 3 cobblestone + 2 sticks -> stone_pickaxe; always equip wooden_pickaxe before mining stone).\n"
+            f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
+            f"3. Set tactical_directive to the single next physical gathering/digging action local S2 should execute AFTER those commands.\n"
+            f"{tool_section}"
+            f"Return valid JSON matching the schema."
+        )
+
+    def decide(
+        self,
+        frame_rgb: np.ndarray,
+        goal: str,
+        current_directive: str,
+        inventory_summary: str,
+        memory_text: str,
+        trigger_reason: str = "init",
+        craftable_text: str = "",
+        proprioception_text: str = "",
+    ) -> tuple[StrategicSystem3Decision | None, dict[str, Any]]:
+        now = time.monotonic()
+        if now < self.backoff_until:
+            return None, {"skipped": "backoff", "remaining_sec": round(self.backoff_until - now, 1)}
+
+        from google.genai import types
+
+        jpeg_bytes = downscale_jpeg(frame_rgb, max_dim=self.frame_max_dim)
+        prompt = self._build_prompt(
+            goal=goal,
+            current_directive=current_directive,
+            inventory_summary=inventory_summary,
+            craftable_text=craftable_text,
+            memory_text=memory_text,
+            trigger_reason=trigger_reason,
+            proprioception_text=proprioception_text,
+        )
+        cfg = self._build_config()
+
+        self.stats.calls_total += 1
+        t0 = time.perf_counter()
+        try:
+            resp = self.client.models.generate_content(
+                model=self.model,
+                contents=[
+                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                    prompt,
+                ],
+                config=cfg,
+            )
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            self.stats.latencies_ms.append(dt_ms)
+
+            usage = getattr(resp, "usage_metadata", None)
+            in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+            out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+            self.stats.input_tokens += in_tok
+            self.stats.output_tokens += out_tok
+
+            decision = (
+                resp.parsed
+                if getattr(resp, "parsed", None) is not None
+                else StrategicSystem3Decision.model_validate_json(resp.text)
+            )
+            decision.fallback_commands = [
+                c.strip() for c in (decision.fallback_commands or []) if isinstance(c, str) and c.strip()
+            ][:6]
+
+            self.stats.calls_ok += 1
+            self._consecutive_429 = 0
+            return decision, {
+                "latency_ms": round(dt_ms, 1),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "jpeg_bytes": len(jpeg_bytes),
+            }
+        except Exception as exc:
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            err_str = f"{type(exc).__name__}: {exc}"
+            self.stats.last_error = err_str[:300]
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "Quota" in err_str:
+                self.stats.calls_429 += 1
+                self._consecutive_429 += 1
+                backoff = min(30.0, 6.0 * (2 ** (self._consecutive_429 - 1)))
+                self.backoff_until = time.monotonic() + backoff
+                return None, {
+                    "error": "429_rate_limit",
+                    "backoff_sec": backoff,
+                    "latency_ms": round(dt_ms, 1),
+                    "detail": err_str[:200],
+                }
+            self.stats.calls_err += 1
+            return None, {"error": err_str[:200], "latency_ms": round(dt_ms, 1)}
