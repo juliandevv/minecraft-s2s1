@@ -1,0 +1,44 @@
+# Default configuration for the Minecraft System 2 + System 1 prototype.
+# Create a new config file for experiments rather than copying scripts.
+
+[sim]
+target_hz = 20
+obs_size = [128, 128]          # 128x128 matches VPT native input; 224x224 optional
+render_size = [640, 360]       # cap render resolution to preserve VRAM & thermals
+gpu_render = true              # sets MINESTUDIO_GPU_RENDER=1 (VirtualGL)
+max_episode_ticks = 6000       # 5 minutes at 20 Hz
+
+[system1]
+model = "steve-1"
+dtype = "bf16"                 # fp16/bf16 autocast on RTX 3500 Ada tensor cores
+cfg_lambda = 6.0               # classifier-free guidance (recommended 5.0 - 7.0)
+default_prompt = "chop trees"
+default_max_ticks = 200        # ~10 seconds per primitive
+
+[system2]
+provider = "google-genai"
+model = "gemini-2.5-flash"     # TODO: update to preferred Flash / Flash-Lite model ID
+poll_interval_sec = 4.0        # async polling cadence (3 - 5 s)
+history_length = 5             # rolling window of recent actions in prompt context
+frame_max_dim = 512            # downscale screenshots before API upload
+
+[watchdog]
+enabled = true
+window_sec = 3.0               # compare frames separated by 3 seconds
+ssim_stall_threshold = 0.96    # trigger immediate System 2 replan if scene is static
+
+[skills]
+allowed = [
+  "chop trees",
+  "collect dirt",
+  "mine stone",
+  "gather wood",
+  "explore",
+  "walk forward",
+  "swim",
+  "look around",
+  "build a dirt tower",
+  "dig down",
+  "dig a hole",
+  "kill sheep",
+]

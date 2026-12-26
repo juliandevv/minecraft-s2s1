@@ -1,0 +1,45 @@
+# Python / environments
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Secrets & local overrides
+.env
+.env.*
+*.local.toml
+*credentials*.json
+*adc*.json
+
+# Heavy artifacts (never commit to git — store on local SSD / Drive / HDD)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+*.weights
+*.ply
+*.splat
+*.usd
+*.usda
+*.usdc
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.bag
+*.mcap
+*.tar
+*.tar.gz
+*.zip
+data/
+datasets/
+checkpoints/
+models/
+outputs/
+logs/
+wandb/
+.cache/
