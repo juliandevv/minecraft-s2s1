@@ -27,6 +27,7 @@ from harness.subtasks import (  # noqa: E402
     get_subtask,
     resolve_interaction_id,
 )
+from tools import list_craftable_commands  # noqa: E402
 
 
 class DummyAgent:
@@ -252,6 +253,19 @@ class TestGeometry3D(unittest.TestCase):
         src = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
         dst = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=180.0)
         self.assertIsNone(reproject_norm_point((500, 500), src, dst, range_m=4.0))
+
+
+class TestTableRequirement(unittest.TestCase):
+    def test_wooden_pickaxe_requires_placed_table_nearby(self) -> None:
+        fake_info = {
+            "inventory": {
+                0: {"type": "oak_planks", "quantity": 6},
+                1: {"type": "stick", "quantity": 4},
+                2: {"type": "crafting_table", "quantity": 1},
+            }
+        }
+        self.assertNotIn("craft:wooden_pickaxe", list_craftable_commands(fake_info, table_nearby=False))
+        self.assertIn("craft:wooden_pickaxe", list_craftable_commands(fake_info, table_nearby=True))
 
 
 if __name__ == "__main__":

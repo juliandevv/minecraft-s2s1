@@ -547,16 +547,31 @@ def main() -> None:
         "s2_model": s2_cfg["model"],
         "obs_size": list(obs_size),
     })
+    placed_tables: list[tuple[float, float, float]] = []
+    prev_table_count = inventory_counts(info).get("crafting_table", 0)
+
+    def _is_table_nearby(pos: tuple[float, float, float] | None, max_dist_m: float = 6.0) -> bool:
+        if pos is None or not placed_tables:
+            return False
+        return any(
+            float(np.hypot(pos[0] - tx, pos[2] - tz)) <= max_dist_m and abs(pos[1] - ty) <= 4.0
+            for tx, ty, tz in placed_tables
+        )
+
     def _format_proprio(pose: CameraPose | None, disp_m: float) -> str:
         if pose is None:
             return ""
         pitch_desc = "looking up" if pose.pitch < -25 else ("looking down" if pose.pitch > 25 else "level")
-        return f"pitch={pose.pitch:+.0f}deg ({pitch_desc}), yaw={pose.yaw:+.0f}deg, y={pose.y:.1f}, disp_subtask={disp_m:.1f}m"
+        near = _is_table_nearby((pose.x, pose.y, pose.z))
+        return (
+            f"pitch={pose.pitch:+.0f}deg ({pitch_desc}), yaw={pose.yaw:+.0f}deg, y={pose.y:.1f}, "
+            f"disp_subtask={disp_m:.1f}m, table_nearby={near}"
+        )
 
-    def _format_craftable(inf: dict[str, Any]) -> str:
+    def _format_craftable(inf: dict[str, Any], pos: tuple[float, float, float] | None) -> str:
         if not crafting_memory:
             return ""
-        cmds = list_craftable_commands(inf)
+        cmds = list_craftable_commands(inf, table_nearby=_is_table_nearby(pos))
         return ", ".join(cmds) if cmds else "(none)"
 
     first_pose = extract_camera_pose(info)
@@ -565,7 +580,7 @@ def main() -> None:
         first_frame,
         summarize_inventory(info),
         pose=first_pose,
-        craftable_text=_format_craftable(info),
+        craftable_text=_format_craftable(info, start_pos),
         proprioception_text=_format_proprio(first_pose, 0.0),
     )
 
@@ -628,6 +643,35 @@ def main() -> None:
             cur_inv_summary = summarize_inventory(info)
             cur_pose = extract_camera_pose(info)
             cur_pos = (cur_pose.x, cur_pose.y, cur_pose.z) if cur_pose is not None else extract_player_pos(info)
+
+            # Detect crafting_table placement in the world (count dropped during gameplay, not via craft command)
+            cur_table_count = cur_inv_counts.get("crafting_table", 0)
+            if cur_table_count < prev_table_count and cur_pos is not None:
+                placed_tables.append(cur_pos)
+                with bridge.lock:
+                    memory.add_landmark(
+                        LandmarkSnapshot(
+                            tick=tick,
+                            label="placed_crafting_table",
+                            position_xyz=cur_pos,
+                            note="Crafting table placed in world",
+                        )
+                    )
+                    bridge.events.append({"tick": tick, "type": "table_placed", "pos": [round(v, 2) for v in cur_pos]})
+                print(f"[world @ tick {tick}] crafting_table PLACED at {tuple(round(v, 1) for v in cur_pos)}", flush=True)
+                bridge.update_snapshot(
+                    tick,
+                    frame,
+                    cur_inv_summary,
+                    pose=cur_pose,
+                    craftable_text=_format_craftable(info, cur_pos),
+                    proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                )
+                bridge.request_replan(tick, "table_placed", {"pos": [round(v, 2) for v in cur_pos]})
+                if pause_on_replan:
+                    waiting_for_handoff_replan = True
+                    replan_wait_start_tick = tick
+            prev_table_count = cur_table_count
             if cur_pos is not None and last_pos is not None:
                 step_d = float(np.hypot(cur_pos[0] - last_pos[0], cur_pos[2] - last_pos[2]))
                 if step_d < 5.0:  # ignore teleports
@@ -647,9 +691,16 @@ def main() -> None:
                     memory.update_last_record_outcome(dec.prev_outcome)
 
                 if dec.fallback_command and not args.no_tools:
-                    ok, msg, obs, info = execute_fallback_command(sim, dec.fallback_command, obs, info)
+                    ok, msg, obs, info = execute_fallback_command(
+                        sim,
+                        dec.fallback_command,
+                        obs,
+                        info,
+                        table_nearby=_is_table_nearby(cur_pos),
+                    )
                     tool_calls += 1
                     cur_inv_counts = dict(inventory_counts(info))
+                    prev_table_count = cur_inv_counts.get("crafting_table", 0)
                     cur_inv_summary = summarize_inventory(info)
                     with bridge.lock:
                         if crafting_memory:
@@ -838,7 +889,7 @@ def main() -> None:
                     cur_inv_summary,
                     policy_ctx,
                     pose=cur_pose,
-                    craftable_text=_format_craftable(info),
+                    craftable_text=_format_craftable(info, cur_pos),
                     proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                 )
                 recent_w = tick_dts[-20:] if tick_dts else [0.05]
@@ -882,7 +933,7 @@ def main() -> None:
                     cur_inv_summary,
                     policy_ctx,
                     pose=cur_pose,
-                    craftable_text=_format_craftable(info),
+                    craftable_text=_format_craftable(info, cur_pos),
                     proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                 )
                 bridge.request_replan(tick, sig.reason, sig.details)
@@ -978,6 +1029,7 @@ def main() -> None:
         "subtask_switches": subtask_switches,
         "pointing_calls": pointing_calls,
         "tool_calls": tool_calls,
+        "placed_tables": [[round(v, 2) for v in p] for p in placed_tables],
         "handoff_triggers": handoff_counts,
         "masked_counts": masked_counts,
         "aux_heads": {
