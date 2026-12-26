@@ -288,7 +288,12 @@ def generate_goal_mask(
     if use_sam2 and rsz_frame is not None:
         sam_mask = _try_sam2_mask(rsz_frame, point_px, bbox_px)
         if sam_mask is not None:
-            return resize_mask(sam_mask, out_size)
+            resized = resize_mask(sam_mask, out_size)
+            # Enforce >= 1.0% minimum area floor so tiny SAM-2 fragments don't vanish after 14x14 ViT patching
+            if float(resized.mean()) >= 0.01:
+                return resized
+            if point_px is not None:
+                return _color_aware_point_mask(rsz_frame, point_px[0], point_px[1])
 
     mask = np.zeros((out_h, out_w), dtype=np.uint8)
     if bbox_px is not None:

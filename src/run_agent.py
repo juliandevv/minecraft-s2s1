@@ -565,6 +565,17 @@ def main() -> None:
                             )
                         )
                 mask_pct = round(float(getattr(agent, "last_mask_area_frac", 0.0)) * 100.0, 1)
+                with bridge.lock:
+                    bridge.events.append({
+                        "tick": tick,
+                        "type": "switch",
+                        "subtask": active_subtask_id,
+                        "interaction": active_interaction,
+                        "target": active_target_label,
+                        "pt": dec.target_point_yx,
+                        "box": dec.target_bbox_yxyx,
+                        "mask_pct": mask_pct,
+                    })
                 print(
                     f"[switch @ tick {tick}] {active_subtask_id} (int={active_interaction}, target={active_target_label!r}, has_mask={has_mask}, mask_area={mask_pct}%)",
                     flush=True,
@@ -596,9 +607,27 @@ def main() -> None:
             stage_sim_ms.append((t_sim1 - t_sim0) * 1e3)
             terminated = bool(done)
 
-            # Update snapshot for background S2 thread
+            # Update snapshot for background S2 thread & log 4 Hz HUD state
             if tick % 5 == 0:
                 bridge.update_snapshot(tick, frame, cur_inv_summary, policy_ctx)
+                recent_w = tick_dts[-20:] if tick_dts else [0.05]
+                recent_hz = len(recent_w) / max(1e-6, sum(recent_w))
+                with bridge.lock:
+                    bridge.events.append({
+                        "tick": tick,
+                        "type": "state",
+                        "subtask": active_subtask_id,
+                        "interaction": active_interaction,
+                        "target": active_target_label,
+                        "mask_pct": round(float(getattr(agent, "last_mask_area_frac", 0.0)) * 100.0, 1),
+                        "inv": cur_inv_summary,
+                        "hz": round(recent_hz, 1),
+                        "v": round(policy_ctx.value, 3) if policy_ctx.value is not None else None,
+                        "vis": round(policy_ctx.visibility, 3) if policy_ctx.visibility is not None else None,
+                        "pred_pt": [round(policy_ctx.target_point[0], 3), round(policy_ctx.target_point[1], 3)]
+                        if policy_ctx.target_point is not None
+                        else None,
+                    })
 
             # Update StateDetector
             sig = detector.update(

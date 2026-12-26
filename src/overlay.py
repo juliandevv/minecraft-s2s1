@@ -62,24 +62,74 @@ def draw_hud(
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Top bar: S1 skill, tick/time, Hz, SSIM, inventory
+    # Spatial overlays for ROCKET-3 (S2 pointed target crosshair/box + live ROCKET-3 predicted centroid)
+    s2_pt = state.get("s2_pt")
+    s2_box = state.get("s2_box")
+    switch_age = tick - state.get("last_switch_tick", -9999)
+    if switch_age <= 60:
+        # Show Gemini's pointed box/crosshair for 3s after switch
+        if isinstance(s2_box, (list, tuple)) and len(s2_box) == 4:
+            y0 = int(round(s2_box[0] / 1000.0 * h))
+            x0 = int(round(s2_box[1] / 1000.0 * w))
+            y1 = int(round(s2_box[2] / 1000.0 * h))
+            x1 = int(round(s2_box[3] / 1000.0 * w))
+            draw.rectangle([(x0, y0), (x1, y1)], outline=(0, 225, 255, 165), width=2)
+        if isinstance(s2_pt, (list, tuple)) and len(s2_pt) == 2:
+            py = int(round(s2_pt[0] / 1000.0 * h))
+            px = int(round(s2_pt[1] / 1000.0 * w))
+            r = 8
+            draw.ellipse([(px - r, py - r), (px + r, py + r)], outline=(0, 235, 255, 235), width=2)
+            draw.line([(px - 13, py), (px + 13, py)], fill=(0, 235, 255, 235), width=2)
+            draw.line([(px, py - 13), (px, py + 13)], fill=(0, 235, 255, 235), width=2)
+
+    pred_pt = state.get("pred_pt")
+    vis_val = state.get("vis")
+    if isinstance(pred_pt, (list, tuple)) and len(pred_pt) == 2 and isinstance(vis_val, (int, float)) and vis_val >= 0.35:
+        # ROCKET-3 predicted target centroid (normalized 0..1 as [x, y] or [y, x])
+        px = int(round(max(0.0, min(1.0, float(pred_pt[0]))) * w))
+        py = int(round(max(0.0, min(1.0, float(pred_pt[1]))) * h))
+        draw.ellipse([(px - 5, py - 5), (px + 5, py + 5)], fill=(80, 255, 110, 210), outline=(10, 40, 15, 230), width=1)
+
+    # Top bar: S1 skill/subtask, tick/time, Hz, V/VIS (or SSIM), inventory
     top_h = 44
     draw.rectangle([(0, 0), (w, top_h)], fill=(12, 16, 24, 195))
 
     sec = tick / max(1.0, fps)
-    skill = state.get("skill", "?")
     hz = state.get("hz")
-    hz_str = f"{hz:.1f} Hz" if isinstance(hz, (int, float)) else "-- Hz"
-    ssim_val = state.get("ssim")
-    ssim_str = f"SSIM:{ssim_val:.3f}" if isinstance(ssim_val, (int, float)) else "SSIM:--"
+    hz_str = f"{hz:.1f}Hz" if isinstance(hz, (int, float)) else "--Hz"
     inv = state.get("inv", "empty")
 
-    is_stalled = (tick - state.get("last_stall_tick", -9999)) <= 40
-    line1 = f"T:{tick:04d} ({sec:5.1f}s) | S1: \"{skill}\" | {hz_str} | {ssim_str}"
-    draw.text((8, 4), line1, fill=(240, 246, 255, 255), font=font_md)
+    backend = state.get("backend")
+    if backend == "rocket3" or state.get("subtask"):
+        sub = state.get("subtask", "?")
+        inter = state.get("interaction", "")
+        tgt = state.get("target", "")
+        mpct = state.get("mask_pct")
+        mpct_str = f" {mpct:.1f}%" if isinstance(mpct, (int, float)) else ""
+        v_val = state.get("v")
+        v_str = f"V:{v_val:+.2f}" if isinstance(v_val, (int, float)) else "V:--"
+        vis_str = f"VIS:{vis_val:.2f}" if isinstance(vis_val, (int, float)) else "VIS:--"
+        tgt_str = f" '{tgt}'" if tgt else ""
+        line1 = f"T:{tick:04d}({sec:4.1f}s) | {sub}[{inter}]{tgt_str}{mpct_str} | {hz_str} | {v_str} {vis_str}"
+    else:
+        skill = state.get("skill", "?")
+        ssim_val = state.get("ssim")
+        ssim_str = f"SSIM:{ssim_val:.3f}" if isinstance(ssim_val, (int, float)) else "SSIM:--"
+        line1 = f"T:{tick:04d} ({sec:5.1f}s) | S1: \"{skill}\" | {hz_str} | {ssim_str}"
+
+    draw.text((8, 4), line1[:88], fill=(240, 246, 255, 255), font=font_md)
     draw.text((8, 23), f"INV: {inv[:78]}", fill=(180, 230, 190, 255), font=font_sm)
 
-    if is_stalled:
+    handoff_reason = state.get("last_handoff_reason")
+    is_handoff = (tick - state.get("last_handoff_tick", -9999)) <= 35 and handoff_reason
+    is_stalled = (tick - state.get("last_stall_tick", -9999)) <= 40
+    if is_handoff:
+        badge_text = str(handoff_reason).upper()[:12]
+        badge_color = (45, 165, 85, 235) if "gain" in str(handoff_reason) else (215, 95, 35, 235)
+        badge_w = max(84, 8 * len(badge_text) + 14)
+        draw.rectangle([(w - badge_w - 6, 22), (w - 6, 40)], fill=badge_color)
+        draw.text((w - badge_w + 1, 24), badge_text, fill=(255, 255, 255, 255), font=font_sm)
+    elif is_stalled:
         badge_w = 92
         draw.rectangle([(w - badge_w - 6, 5), (w - 6, 25)], fill=(210, 40, 40, 235))
         draw.text((w - badge_w + 6, 8), "STALL !!", fill=(255, 255, 255, 255), font=font_md)
@@ -142,11 +192,24 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
 
     state: dict[str, Any] = {
         "goal": None,
+        "backend": None,
         "skill": "chop trees",
+        "subtask": None,
+        "interaction": "",
+        "target": "",
+        "mask_pct": None,
         "inv": "empty",
         "hz": None,
         "ssim": None,
+        "v": None,
+        "vis": None,
+        "pred_pt": None,
+        "s2_pt": None,
+        "s2_box": None,
+        "last_switch_tick": -9999,
         "last_stall_tick": -9999,
+        "last_handoff_tick": -9999,
+        "last_handoff_reason": None,
         "s2_obs": "(waiting for first System 2 call...)",
         "s2_status": "init",
         "s2_lat_ms": None,
@@ -165,11 +228,30 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                 etype = evt.get("type")
                 if etype == "meta":
                     state["goal"] = evt.get("goal", state["goal"])
+                    state["backend"] = evt.get("backend", state["backend"])
                 elif etype == "state":
                     state["skill"] = evt.get("skill", state["skill"])
+                    state["subtask"] = evt.get("subtask", state["subtask"])
+                    state["interaction"] = evt.get("interaction", state["interaction"])
+                    state["target"] = evt.get("target", state["target"])
+                    state["mask_pct"] = evt.get("mask_pct", state["mask_pct"])
                     state["inv"] = evt.get("inv", state["inv"])
                     state["hz"] = evt.get("hz", state["hz"])
                     state["ssim"] = evt.get("ssim", state["ssim"])
+                    state["v"] = evt.get("v", state["v"])
+                    state["vis"] = evt.get("vis", state["vis"])
+                    state["pred_pt"] = evt.get("pred_pt", state["pred_pt"])
+                elif etype == "switch":
+                    state["last_switch_tick"] = int(evt.get("tick", tick))
+                    state["subtask"] = evt.get("subtask", state["subtask"])
+                    state["interaction"] = evt.get("interaction", state["interaction"])
+                    state["target"] = evt.get("target", state["target"])
+                    state["mask_pct"] = evt.get("mask_pct", state["mask_pct"])
+                    state["s2_pt"] = evt.get("pt")
+                    state["s2_box"] = evt.get("box")
+                elif etype == "handoff_trigger":
+                    state["last_handoff_tick"] = int(evt.get("tick", tick))
+                    state["last_handoff_reason"] = evt.get("reason")
                 elif etype == "stall_watchdog":
                     state["last_stall_tick"] = int(evt.get("tick", tick))
                     state["ssim"] = evt.get("ssim", state["ssim"])
@@ -179,8 +261,11 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                     dec = evt.get("decision")
                     if dec:
                         state["s2_obs"] = dec.get("observation", "")
-                        state["s2_status"] = dec.get("status", "ok")
-                        state["skill"] = dec.get("skill_prompt", state["skill"])
+                        state["s2_status"] = dec.get("status", dec.get("prev_outcome", "ok"))
+                        if "skill_prompt" in dec:
+                            state["skill"] = dec["skill_prompt"]
+                        if "subtask_id" in dec:
+                            state["subtask"] = dec["subtask_id"]
                         state["s2_fb"] = dec.get("fallback_command")
                         state["s2_err"] = None
                     elif evt.get("error"):
