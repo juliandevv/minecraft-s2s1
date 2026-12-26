@@ -690,17 +690,20 @@ def main() -> None:
                         else None,
                     })
 
-            # Update StateDetector
-            sig = detector.update(
-                StepObservation(
-                    tick=tick,
-                    position_xyz=cur_pos,
-                    inventory_counts=cur_inv_counts,
-                    attack_active=attack_active,
-                    policy_ctx=policy_ctx,
+            # Update StateDetector (skip while paused waiting for S2 so hold-still never causes false pose_stall)
+            if not (waiting_for_handoff_replan and pause_on_replan):
+                sig = detector.update(
+                    StepObservation(
+                        tick=tick,
+                        position_xyz=cur_pos,
+                        inventory_counts=cur_inv_counts,
+                        attack_active=attack_active,
+                        policy_ctx=policy_ctx,
+                    )
                 )
-            )
-            if sig.should_handoff:
+            else:
+                sig = None
+            if sig is not None and sig.should_handoff:
                 last_handoff_reason = sig.reason
                 handoff_counts[sig.reason] = handoff_counts.get(sig.reason, 0) + 1
                 bridge.update_snapshot(tick, frame, cur_inv_summary, policy_ctx)

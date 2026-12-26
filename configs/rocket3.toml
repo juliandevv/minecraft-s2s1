@@ -14,7 +14,11 @@ repo_id = "CraftJarvis/ROCKET-3-1.5x"
 filename = "rocket3.ckpt"
 dtype = "bf16"                 # bf16 autocast on RTX 3500 Ada tensor cores
 deterministic = false
-reset_memory_on_goal = false
+reset_memory_on_goal = true    # Fix A: clear stale Transformer-XL momentum & env_prev_action on goal switch
+pause_on_replan = true         # Fix B: hold still on handoff replan so O_g == O_t (eliminated visibility_lost!)
+temperature = 1.0              # Ablation showed T<0.8 + top-p freezes camera on 0-deg bin; keep native T=1.0
+max_cam_deg = 12.0             # Safety slew-rate ceiling above natural p95 (10 deg/tick)
+scan_explore = false           # Use Gemini never-blank approach pointing
 use_sam2 = true                # one-shot facebook/sam2.1-hiera-tiny (~155 MB) for tight 2-3 block masks
 # STEVE-1 fallback parameters (used only when backend = "steve1")
 steve1_checkpoint = "CraftJarvis/MineStudio_STEVE-1.official"
@@ -25,7 +29,7 @@ provider = "google-genai"
 model = "gemini-3.5-flash-lite"
 media_resolution = "medium"    # 560 img tokens
 thinking_level = "minimal"     # keep p95 latency ~1-2s
-poll_interval_sec = 8.0        # periodic backup poll (longer so S1 can harvest a 2-3 block cluster before S2 interrupts)
+poll_interval_sec = 12.0       # Event-driven HiSTEVE cadence; StateDetector wakes S2 immediately on completion/stall
 frame_max_dim = 512
 max_records = 8
 max_landmarks = 6
