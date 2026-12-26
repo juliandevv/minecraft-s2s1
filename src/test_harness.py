@@ -635,36 +635,45 @@ class TestWave1Upgrades(unittest.TestCase):
             min_ticks_before_failure=40,
             cooldown_ticks=20,
         )
-        det = StateDetector(cfg)
-        det.reset_subtask(tick=0, subtask_id="approach_target", budget_ticks=200, has_target_mask=True)
-        triggered = None
-        for t in range(60):
-            sig = det.update(
-                StepObservation(
-                    tick=t,
-                    position_xyz=(1.0, 64.0, 1.0),
-                    policy_ctx=PolicyContext(value=0.3, visibility=0.8),
+        # MUST fire during locomotion subtasks (approach_target and explore_for)
+        for sub_id in ("approach_target", "explore_for"):
+            det = StateDetector(cfg)
+            det.reset_subtask(tick=0, subtask_id=sub_id, budget_ticks=200, has_target_mask=True)
+            triggered = None
+            for t in range(46):
+                sig = det.update(
+                    StepObservation(
+                        tick=t,
+                        position_xyz=(1.0, 64.0, 1.0),
+                        policy_ctx=PolicyContext(value=0.3, visibility=0.8),
+                    )
                 )
-            )
-            if sig.should_handoff:
-                triggered = sig
-                break
-        self.assertIsNotNone(triggered)
-        self.assertEqual(triggered.reason, "pose_stall")
+                if sig.should_handoff:
+                    triggered = sig
+                    break
+            self.assertIsNotNone(triggered, f"Expected pose_stall on {sub_id}")
+            self.assertEqual(triggered.reason, "pose_stall")
 
-        # Suppressed if inventory gained recently
-        det2 = StateDetector(cfg)
-        det2.reset_subtask(
+        # MUST NOT fire during acquire_resource (breaking a wood log takes ~60 ticks standing still)
+        det_mine = StateDetector(cfg)
+        det_mine.reset_subtask(
             tick=0,
             subtask_id="acquire_resource",
             budget_ticks=200,
             initial_inventory={"oak_log": 0},
             target_label="oak_log",
         )
-        for t in range(50):
-            inv = {"oak_log": 1} if t >= 30 else {"oak_log": 0}
-            sig = det2.update(StepObservation(tick=t, position_xyz=(0.0, 64.0, 0.0), inventory_counts=inv))
-            self.assertNotEqual(sig.reason, "pose_stall")
+        for t in range(65):
+            sig = det_mine.update(
+                StepObservation(
+                    tick=t,
+                    position_xyz=(0.0, 64.0, 0.0),
+                    inventory_counts={"oak_log": 0},
+                    attack_active=False,
+                    policy_ctx=PolicyContext(value=0.3, visibility=0.8),
+                )
+            )
+            self.assertNotEqual(sig.reason, "pose_stall", f"False pose_stall during acquire_resource at tick {t}")
 
     def test_target_aware_inventory_gain(self) -> None:
         det = StateDetector(DetectorConfig(min_inv_gain_for_handoff=3))

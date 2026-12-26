@@ -20,13 +20,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.patches as mpatches  # noqa: E402
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-from PIL import Image, ImageDraw, ImageFont  # noqa: E402
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 # Okabe-Ito colorblind-safe palette
 PALETTE = [
@@ -78,7 +73,12 @@ MILESTONE_SPEC: list[tuple[str, str, tuple[str, ...]]] = [
 ]
 
 
-def _setup_pub_style() -> None:
+def _setup_pub_style() -> Any:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
@@ -99,6 +99,7 @@ def _setup_pub_style() -> None:
             "savefig.facecolor": "white",
         }
     )
+    return plt
 
 
 def parse_inventory_string(inv_str: str) -> dict[str, int]:
@@ -214,7 +215,7 @@ def format_comparison_markdown(rows: list[dict[str, Any]]) -> str:
 
 def plot_comparison_metrics(rows: list[dict[str, Any]], out_path: Path, dpi: int = 180) -> None:
     """Render publication-grade multi-panel ``comparison_metrics.png``."""
-    _setup_pub_style()
+    plt = _setup_pub_style()
     n = len(rows)
     labels = [r["label"] for r in rows]
     x = np.arange(n)
@@ -223,7 +224,7 @@ def plot_comparison_metrics(rows: list[dict[str, Any]], out_path: Path, dpi: int
     fig = plt.figure(figsize=(max(12.5, 2.2 * n + 6.0), 8.8), constrained_layout=True)
     gs = fig.add_gridspec(3, 3, height_ratios=[1.0, 1.0, 0.85])
 
-    def _bar_panel(ax: plt.Axes, values: list[float], title: str, ylabel: str, fmt: str = "{:.1f}", ylim_top: float | None = None) -> None:
+    def _bar_panel(ax: Any, values: list[float], title: str, ylabel: str, fmt: str = "{:.1f}", ylim_top: float | None = None) -> None:
         bars = ax.bar(x, values, color=colors, width=0.58, edgecolor="#222222", linewidth=0.6)
         ax.set_title(title)
         ax.set_ylabel(ylabel)
@@ -348,7 +349,8 @@ def plot_timeline(
     dpi: int = 180,
 ) -> None:
     """Render a multi-track execution timeline PNG from ``_events.jsonl``."""
-    _setup_pub_style()
+    plt = _setup_pub_style()
+    import matplotlib.patches as mpatches
     events = load_events_jsonl(events_path)
     summary = json.loads(summary_path.read_text(encoding="utf-8-sig")) if (summary_path and summary_path.is_file()) else {}
 
@@ -811,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("runs", nargs="+", help="Run summary JSON paths (globs allowed)")
     p_cmp.add_argument("--out", type=Path, required=True, help="Output directory")
     p_cmp.add_argument("--labels", nargs="*", default=None, help="Optional custom labels matching runs")
+    p_cmp.add_argument("--table-only", action="store_true", help="Write markdown table only (skip matplotlib PNG)")
     p_cmp.add_argument("--dpi", type=int, default=180)
 
     p_tl = sub.add_parser("timeline", help="Plot multi-track timeline PNG from _events.jsonl")
@@ -840,9 +843,12 @@ def main(argv: list[str] | None = None) -> int:
         print(md)
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / "comparison_table.md").write_text(md + "\n", encoding="utf-8")
-        out_png = args.out / "comparison_metrics.png"
-        plot_comparison_metrics(rows, out_png, dpi=args.dpi)
-        print(f"\n[analyze_runs] saved {out_png} and {args.out / 'comparison_table.md'}")
+        if args.table_only:
+            print(f"\n[analyze_runs] saved {args.out / 'comparison_table.md'} (table-only)")
+        else:
+            out_png = args.out / "comparison_metrics.png"
+            plot_comparison_metrics(rows, out_png, dpi=args.dpi)
+            print(f"\n[analyze_runs] saved {out_png} and {args.out / 'comparison_table.md'}")
         return 0
 
     if args.cmd == "timeline":

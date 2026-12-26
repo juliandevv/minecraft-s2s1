@@ -396,7 +396,8 @@ class SpatialSystem2Orchestrator:
         craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
         ego_hint = (
             "If stuck in leaves/wall, looking steeply up/down, or no target is visible, use an ego-reposition subtask "
-            "('back_up', 'turn_left', 'turn_right', 'level_pitch', or 'look_down') with null target_point_yx.\n"
+            "('back_up', 'jump_forward', 'turn_left', 'turn_right', 'level_pitch', or 'look_down') with null target_point_yx. "
+            "If pose_stall occurred on a ledge/pit/terrain, use 'jump_forward' to climb out (or 'back_up' if blocked by a solid wall).\n"
             if any(getattr(s, "is_ego_primitive", False) for s in self.subtask_catalog.values())
             else ""
         )

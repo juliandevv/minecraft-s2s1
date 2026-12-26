@@ -386,37 +386,36 @@ class StateDetector:
         if (tick - self.last_handoff_tick) < self.cfg.cooldown_ticks:
             return HandoffSignal(should_handoff=False, reason="cooldown", score=0.0)
 
-        # 3. Sliding-window pose_stall (non-ego movement/mining subtasks; suppressed by recent inv gain or active visible mining)
+        # 3. Sliding-window pose_stall (locomotion/navigation subtasks ONLY — never during mining/hunting where standing still is expected)
+        is_locomotion_subtask = (
+            self.subtask_id in ("explore_for", "approach_target")
+            or self.subtask_spec.interaction_type in ("approach", "navigate", "explore")
+        )
         if (
             not self.subtask_spec.is_ego_primitive
+            and is_locomotion_subtask
             and "pose_stall" in failure_signatures
             and self.cfg.stall_window_ticks > 0
             and self.cfg.stall_min_disp_m > 0.0
             and len(self._pos_history) >= 2
             and (tick - self._last_inv_gain_tick) >= self.cfg.stall_inv_suppress_ticks
         ):
-            actively_mining_visible = (
-                self.subtask_id == "acquire_resource"
-                and obs.attack_active
-                and (vis is None or vis >= 0.5)
-            )
-            if not actively_mining_visible:
-                oldest_tick, oldest_pos = self._pos_history[0]
-                if (tick - oldest_tick) >= self.cfg.stall_window_ticks and self._last_pos is not None:
-                    win_disp = _xyz_distance(oldest_pos, self._last_pos)
-                    if win_disp < self.cfg.stall_min_disp_m:
-                        self.last_handoff_tick = tick
-                        self._pos_history.clear()
-                        return HandoffSignal(
-                            should_handoff=True,
-                            reason="pose_stall",
-                            score=round(1.0 - min(1.0, win_disp / max(1e-6, self.cfg.stall_min_disp_m)), 3),
-                            details={
-                                "window_ticks": tick - oldest_tick,
-                                "disp_m": round(win_disp, 3),
-                                "min_disp_m": self.cfg.stall_min_disp_m,
-                            },
-                        )
+            oldest_tick, oldest_pos = self._pos_history[0]
+            if (tick - oldest_tick) >= self.cfg.stall_window_ticks and self._last_pos is not None:
+                win_disp = _xyz_distance(oldest_pos, self._last_pos)
+                if win_disp < self.cfg.stall_min_disp_m:
+                    self.last_handoff_tick = tick
+                    self._pos_history.clear()
+                    return HandoffSignal(
+                        should_handoff=True,
+                        reason="pose_stall",
+                        score=round(1.0 - min(1.0, win_disp / max(1e-6, self.cfg.stall_min_disp_m)), 3),
+                        details={
+                            "window_ticks": tick - oldest_tick,
+                            "disp_m": round(win_disp, 3),
+                            "min_disp_m": self.cfg.stall_min_disp_m,
+                        },
+                    )
 
         # 4. Policy-coupled visibility lost / dropped (when contract watches visibility_lost)
         if self.has_target_mask and vis is not None and "visibility_lost" in failure_signatures:

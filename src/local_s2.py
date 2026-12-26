@@ -229,7 +229,7 @@ class LocalTacticalS2:
             "Rules:\n"
             "1. In mining range -> acquire_resource (not approach_target).\n"
             "2. Digging down/mining stone & pitch<+30deg -> look_down (p=null); once pitch>=+30deg -> acquire_resource on ground/stone.\n"
-            f"3. Stuck/occluded -> {ego_str} (p=null).\n"
+            f"3. Stuck/occluded -> {ego_str} (p=null). If pose_stall occurred on a ledge/pit/terrain, use jump_forward to climb out (or back_up if blocked by a solid wall).\n"
             "4. NEVER default p to [500,500]. Point p=[x,y] (0..1000, x=left->right, y=top->bottom) at the EXACT visible target pixel, or set s=\"explore_for\" and p=null if not clearly visible.\n"
             "5. e=false by default. ONLY set e=true if target is completely absent after exploring, stuck after retrying, or a prerequisite tool/item is missing."
         )
