@@ -156,15 +156,17 @@ class LocalTacticalS2:
 
     def _build_system_prompt(self) -> str:
         ids = ", ".join(self.subtask_catalog.keys())
+        ego_ids = [sid for sid, spec in self.subtask_catalog.items() if getattr(spec, "is_ego_primitive", False)]
+        ego_str = "/".join(ego_ids) if ego_ids else "explore_for"
         return (
             "You are a fast Minecraft tactical S2 controller. Output compact JSON only.\n"
             f"Subtasks: {ids}.\n"
             "Rules:\n"
             "1. thought: <=8 words.\n"
             "2. In mining range of target -> acquire_resource (not approach_target).\n"
-            "3. Digging down/mining stone & pitch<+30deg -> look_down (point_2d=null).\n"
-            "4. Stuck/occluded/no target -> back_up/turn_left/turn_right/level_pitch (point_2d=null).\n"
-            "5. Target subtasks -> native point_2d=[x,y] in 0..1000 (x=left->right, y=top->bottom).\n"
+            "3. Digging down/mining stone & pitch<+30deg -> look_down (point_2d=null); once pitch>=+30deg -> acquire_resource on ground/stone.\n"
+            f"4. Stuck/occluded/no target -> {ego_str} (point_2d=null) or explore_for on open horizon.\n"
+            "5. Target subtasks -> native point_2d=[x,y] in 0..1000 (x=left->right, y=top->bottom); point directly at off-center targets.\n"
             "6. needs_s3=true ONLY if directive satisfied, crafting/equip needed, or repeatedly blocked."
         )
 

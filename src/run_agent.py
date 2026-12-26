@@ -562,10 +562,13 @@ def main() -> None:
 
     if three_layer:
         local_url = args.local_s2_url or str(local_s2_cfg.get("base_url", "http://127.0.0.1:8080"))
+        # Exclude turn_left/turn_right from single-frame local S2 to prevent 20-tick turn oscillation;
+        # ROCKET-3 smoothly turns toward any off-center point_2d directly.
+        local_catalog = {k: v for k, v in active_catalog.items() if k not in ("turn_left", "turn_right")}
         local_s2 = LocalTacticalS2(
             base_url=local_url,
             model=str(local_s2_cfg.get("model", "Qwen3VL-4B-Instruct-Q4_K_M")),
-            subtask_catalog=active_catalog,
+            subtask_catalog=local_catalog,
             frame_max_dim=int(local_s2_cfg.get("frame_max_dim", 512)),
             jpeg_quality=int(local_s2_cfg.get("jpeg_quality", 80)),
             max_tokens=int(local_s2_cfg.get("max_tokens", 96)),
@@ -1129,7 +1132,8 @@ def main() -> None:
                     policy_summary=detector.format_policy_summary(policy_ctx),
                 )
                 bridge.request_replan(tick, sig.reason, sig.details)
-                if pause_on_replan:
+                # Only pause S1 on active-target handoffs (skip pause on budget_expired, esp. after short ego primitives)
+                if pause_on_replan and sig.reason != "budget_expired":
                     waiting_for_handoff_replan = True
                     replan_wait_start_tick = tick
                 print(
