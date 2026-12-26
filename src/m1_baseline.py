@@ -146,7 +146,14 @@ def main() -> None:
 
     import imageio.v2 as imageio
 
-    writer = imageio.get_writer(str(video_path), fps=int(target_hz), codec="libx264")
+    writer = imageio.get_writer(
+        str(video_path),
+        format="FFMPEG",
+        mode="I",
+        fps=int(target_hz),
+        codec="libx264",
+        macro_block_size=1,
+    )
     tick_dts: list[float] = []
     infer_dts: list[float] = []
     step_dts: list[float] = []
@@ -158,7 +165,7 @@ def main() -> None:
                 t_tick0 = time.perf_counter()
 
                 # Record full-res render frame if available, else obs frame
-                frame = info.get("pov", obs["image"])
+                frame = np.ascontiguousarray(info.get("pov", obs["image"]), dtype=np.uint8)
                 writer.append_data(frame)
 
                 # Prepare (B=1, T=1, H, W, C) image tensor for STEVE-1
