@@ -375,6 +375,9 @@ class SpatialSystem2Orchestrator:
         handoff_reason: str,
         ticks_on_subtask: int = 0,
         policy_summary: str = "",
+        proprioception_text: str = "",
+        craftable_text: str = "",
+        has_history_frames: bool = False,
     ) -> str:
         catalog_lines = [
             f'- "{sid}" (interaction_type="{spec.interaction_type}", default_ticks={spec.default_budget_ticks}): {spec.description}'
@@ -388,24 +391,41 @@ class SpatialSystem2Orchestrator:
             else "Always set fallback_command to null.\n"
         )
         policy_line = f"System 1 telemetry: {policy_summary}\n" if policy_summary else ""
+        proprio_line = f"Proprioception: {proprioception_text}\n" if proprioception_text else ""
+        craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
+        ego_hint = (
+            "If stuck in leaves/wall, looking steeply up/down, or no target is visible, use an ego-reposition subtask "
+            "('back_up', 'turn_left', 'turn_right', 'level_pitch', or 'look_down') with null target_point_yx.\n"
+            if any(getattr(s, "is_ego_primitive", False) for s in self.subtask_catalog.values())
+            else ""
+        )
+        frame_note = (
+            "Images above show recent history (T-3s, T-1.5s) followed by the CURRENT frame (last image). "
+            "Always point target_point_yx on the LAST (CURRENT) image.\n"
+            if has_history_frames
+            else ""
+        )
         return (
             f"You are the System 2 spatial planner for a Minecraft survival agent.\n"
+            f"{frame_note}"
             f"Overall objective: {goal}\n"
             f"Handoff trigger: {handoff_reason} (current subtask elapsed={ticks_on_subtask} ticks)\n"
             f"Ground-truth inventory: {inventory_summary}\n"
+            f"{craft_line}"
+            f"{proprio_line}"
             f"{policy_line}"
             f"{memory_text}\n\n"
             f"Allowed subtask catalog:\n{catalog_str}\n\n"
             f"Instructions:\n"
             f"1. Visually verify whether the previous subtask succeeded, is in_progress, failed, or none.\n"
-            f"2. Check ground-truth inventory against ALL parts of the objective. As soon as you have ingredients for "
-            f"a needed tool/item (e.g. >=3 logs -> craft:planks, craft:sticks, craft:crafting_table, craft:wooden_pickaxe, "
-            f"equip:wooden_pickaxe; >=3 cobblestone + 2 sticks -> craft:stone_pickaxe), emit that fallback_command right away! "
-            f"Always equip:wooden_pickaxe BEFORE mining stone (dig down through dirt/grass if no stone cliff is visible).\n"
+            f"2. Check ground-truth inventory & craftable recipes against ALL parts of the objective. As soon as a needed "
+            f"recipe appears in 'Craftable right now' (e.g. craft:planks, craft:sticks, craft:crafting_table, "
+            f"craft:wooden_pickaxe, craft:stone_pickaxe), emit that fallback_command immediately — never repeat a failed craft! "
+            f"Always equip:wooden_pickaxe BEFORE mining stone.\n"
             f"3. Choose the next subtask_id from the catalog and matching interaction_type.\n"
-            f"4. ALWAYS provide a normalized 0..1000 target_point_yx=[y, x] (and optional target_bbox_yxyx) so System 1 "
-            f"never receives a blank mask. Even for 'explore_for' or stall recovery, point at a visible clearing, horizon, "
-            f"or far-left [480, 100] / far-right [480, 900] edge to walk or swivel toward fresh terrain.\n"
+            f"4. For target-directed subtasks (acquire_resource, approach_target, hunt_target, interact_target, explore_for), "
+            f"ALWAYS provide normalized 0..1000 target_point_yx=[y, x] (and optional tight target_bbox_yxyx) on the CURRENT frame.\n"
+            f"{ego_hint}"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )
@@ -419,6 +439,9 @@ class SpatialSystem2Orchestrator:
         handoff_reason: str = "poll",
         ticks_on_subtask: int = 0,
         policy_summary: str = "",
+        history_frames: list[np.ndarray] | None = None,
+        proprioception_text: str = "",
+        craftable_text: str = "",
     ) -> tuple[SpatialSystem2Decision | None, dict[str, Any]]:
         """Call the VLM once. Returns (SpatialSystem2Decision | None, meta_dict)."""
         now = time.monotonic()
@@ -428,6 +451,16 @@ class SpatialSystem2Orchestrator:
         from google.genai import types
 
         jpeg_bytes = downscale_jpeg(frame_rgb, max_dim=self.frame_max_dim)
+        contents: list[Any] = []
+        has_hist = bool(history_frames)
+        if history_frames:
+            for idx, hf in enumerate(history_frames):
+                h_bytes = downscale_jpeg(hf, max_dim=256, quality=70)
+                contents.append(f"History frame {idx + 1} (older):")
+                contents.append(types.Part.from_bytes(data=h_bytes, mime_type="image/jpeg"))
+            contents.append("CURRENT frame (point target_point_yx on THIS image):")
+        contents.append(types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"))
+
         prompt = self._build_prompt(
             goal=goal,
             inventory_summary=inventory_summary,
@@ -435,7 +468,11 @@ class SpatialSystem2Orchestrator:
             handoff_reason=handoff_reason,
             ticks_on_subtask=ticks_on_subtask,
             policy_summary=policy_summary,
+            proprioception_text=proprioception_text,
+            craftable_text=craftable_text,
+            has_history_frames=has_hist,
         )
+        contents.append(prompt)
         cfg = self._build_config()
 
         self.stats.calls_total += 1
@@ -443,10 +480,7 @@ class SpatialSystem2Orchestrator:
         try:
             resp = self.client.models.generate_content(
                 model=self.model,
-                contents=[
-                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
-                    prompt,
-                ],
+                contents=contents,
                 config=cfg,
             )
             dt_ms = (time.perf_counter() - t0) * 1e3

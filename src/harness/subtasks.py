@@ -49,6 +49,7 @@ class SubtaskSpec:
     failure_signatures: tuple[str, ...]
     completion_criterion: str
     requires_target_mask: bool = True
+    is_ego_primitive: bool = False
     fallback_text_prompt: str = "chop trees"
 
 
@@ -143,6 +144,77 @@ SUBTASK_CATALOG: dict[str, SubtaskSpec] = {
         completion_criterion="exited_water",
         requires_target_mask=False,
         fallback_text_prompt="swim",
+    ),
+    # Ego-centric reposition / escape ("home") primitives — robotics analog to retract_ee / rotate_base / tilt_cam
+    "back_up": SubtaskSpec(
+        subtask_id="back_up",
+        description="Walk backward ~1.2s while leveling pitch to horizon (escape leaves, corners, or too-close walls).",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=26,
+        progress_signals=("pose_displacement",),
+        failure_signatures=("budget_expired",),
+        completion_criterion="repositioned_clear",
+        requires_target_mask=False,
+        is_ego_primitive=True,
+        fallback_text_prompt="climb up",
+    ),
+    "turn_left": SubtaskSpec(
+        subtask_id="turn_left",
+        description="Smoothly turn camera ~75 deg left while leveling pitch to scan new terrain.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=18,
+        progress_signals=("visual_novelty",),
+        failure_signatures=("budget_expired",),
+        completion_criterion="turned_left",
+        requires_target_mask=False,
+        is_ego_primitive=True,
+        fallback_text_prompt="climb up",
+    ),
+    "turn_right": SubtaskSpec(
+        subtask_id="turn_right",
+        description="Smoothly turn camera ~75 deg right while leveling pitch to scan new terrain.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=18,
+        progress_signals=("visual_novelty",),
+        failure_signatures=("budget_expired",),
+        completion_criterion="turned_right",
+        requires_target_mask=False,
+        is_ego_primitive=True,
+        fallback_text_prompt="climb up",
+    ),
+    "level_pitch": SubtaskSpec(
+        subtask_id="level_pitch",
+        description="Home camera pitch smoothly back to level horizon (0 deg) when looking too far up or down.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=14,
+        progress_signals=("pitch_leveled",),
+        failure_signatures=("budget_expired",),
+        completion_criterion="pitch_at_horizon",
+        requires_target_mask=False,
+        is_ego_primitive=True,
+        fallback_text_prompt="climb up",
+    ),
+    "look_down": SubtaskSpec(
+        subtask_id="look_down",
+        description="Tilt camera downward (+55 deg) to inspect and mine dirt/stone blocks below feet.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=14,
+        progress_signals=("ground_visible",),
+        failure_signatures=("budget_expired",),
+        completion_criterion="looking_at_ground",
+        requires_target_mask=False,
+        is_ego_primitive=True,
+        fallback_text_prompt="dig down",
     ),
 }
 

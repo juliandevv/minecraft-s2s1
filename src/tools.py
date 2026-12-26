@@ -223,3 +223,24 @@ def execute_fallback_command(
         return False, f"Cannot equip '{target}': not found in inventory ({summarize_inventory(info)})", obs, info
 
     return False, f"Unsupported fallback_command '{command}'", obs, info
+
+
+def list_craftable_commands(info: dict[str, Any]) -> list[str]:
+    """Return ``craft:<name>`` commands currently satisfiable from ground-truth inventory."""
+    counts = inventory_counts(info)
+    craftable: list[str] = []
+    for name, recipe in RECIPES.items():
+        if recipe.requires_table and counts.get("crafting_table", 0) <= 0:
+            continue
+        working = counts.copy()
+        ok = True
+        for req_item, req_qty in recipe.ingredients:
+            plan = _resolve_ingredient(req_item, working, req_qty)
+            if plan is None:
+                ok = False
+                break
+            for item_id, take in plan:
+                working[item_id] -= take
+        if ok:
+            craftable.append(f"craft:{name}")
+    return craftable

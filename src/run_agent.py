@@ -31,11 +31,12 @@ import urllib3.util.connection as urllib3_cn
 from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
 from harness.detector import DetectorConfig, StateDetector, StepObservation
+from harness.geometry import CameraPose, reproject_norm_point
 from harness.interfaces import ActionAgent, GoalSpec, PolicyContext
 from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord
 from harness.subtasks import SUBTASK_CATALOG, get_subtask
 from system2 import SpatialSystem2Decision, SpatialSystem2Orchestrator
-from tools import execute_fallback_command, inventory_counts, summarize_inventory
+from tools import execute_fallback_command, inventory_counts, list_craftable_commands, summarize_inventory
 
 try:
     import tomllib
@@ -85,6 +86,49 @@ def extract_player_pos(info: dict[str, Any]) -> tuple[float, float, float] | Non
         return None
 
 
+def extract_camera_pose(info: dict[str, Any]) -> CameraPose | None:
+    pos = info.get("player_pos")
+    if not isinstance(pos, dict):
+        return None
+    try:
+        return CameraPose(
+            x=float(pos["x"]),
+            y=float(pos["y"]),
+            z=float(pos["z"]),
+            pitch=float(pos.get("pitch", 0.0)),
+            yaw=float(pos.get("yaw", 0.0)),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def execute_ego_primitive_action(
+    sim: Any,
+    subtask_id: str,
+    cur_pose: CameraPose | None,
+) -> dict[str, Any]:
+    """Generate one tick of an ego-centric reposition/escape ('home') primitive."""
+    env_action = sim.env.action_space.no_op()
+    cur_pitch = cur_pose.pitch if cur_pose is not None else 0.0
+
+    def _pitch_step(target_pitch: float, max_step: float = 6.0) -> float:
+        err = target_pitch - cur_pitch
+        return float(max(-max_step, min(max_step, err * 0.45)))
+
+    if subtask_id == "back_up":
+        env_action["back"] = 1
+        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), 0.0], dtype=np.float32)
+    elif subtask_id == "turn_left":
+        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), -4.5], dtype=np.float32)
+    elif subtask_id == "turn_right":
+        env_action["camera"] = np.array([_pitch_step(0.0, 5.0), 4.5], dtype=np.float32)
+    elif subtask_id == "level_pitch":
+        env_action["camera"] = np.array([_pitch_step(0.0, 6.0), 0.0], dtype=np.float32)
+    elif subtask_id == "look_down":
+        env_action["camera"] = np.array([_pitch_step(55.0, 6.0), 0.0], dtype=np.float32)
+    return env_action
+
+
 def apply_minecraft_action_mask(
     env_action: dict[str, Any],
     profile: str,
@@ -123,11 +167,15 @@ class HarnessBridge:
         self.current_tick: int = 0
         self.subtask_start_tick: int = 0
         self.latest_frame: np.ndarray | None = None
+        self.latest_pose: CameraPose | None = None
+        self.frame_history: list[tuple[int, np.ndarray]] = []
         self.latest_inv_summary: str = "empty"
+        self.latest_craftable: str = ""
+        self.latest_proprioception: str = ""
         self.latest_policy_summary: str = ""
         self.pending_reason: str = "init"
 
-        self.pending_decision: tuple[SpatialSystem2Decision, np.ndarray] | None = None
+        self.pending_decision: tuple[SpatialSystem2Decision, np.ndarray, CameraPose | None] | None = None
         self.events: list[dict[str, Any]] = []
 
     def update_snapshot(
@@ -136,11 +184,21 @@ class HarnessBridge:
         frame: np.ndarray,
         inv_summary: str,
         policy_ctx: PolicyContext | None = None,
+        pose: CameraPose | None = None,
+        craftable_text: str = "",
+        proprioception_text: str = "",
     ) -> None:
         with self.lock:
             self.current_tick = tick
             self.latest_frame = frame
+            self.latest_pose = pose
+            if not self.frame_history or (tick - self.frame_history[-1][0]) >= 25:
+                self.frame_history.append((tick, frame.copy()))
+                if len(self.frame_history) > 4:
+                    self.frame_history.pop(0)
             self.latest_inv_summary = inv_summary
+            self.latest_craftable = craftable_text
+            self.latest_proprioception = proprioception_text
             if policy_ctx is not None and (policy_ctx.value is not None or policy_ctx.visibility is not None):
                 v_str = f"{policy_ctx.value:.3f}" if policy_ctx.value is not None else "n/a"
                 vis_str = f"{policy_ctx.visibility:.3f}" if policy_ctx.visibility is not None else "n/a"
@@ -153,15 +211,24 @@ class HarnessBridge:
             self.events.append({"tick": tick, "type": "handoff_trigger", "reason": reason, **(details or {})})
         self.replan_event.set()
 
-    def read_for_s2(self) -> tuple[int, np.ndarray | None, str, str, str, int, str]:
+    def read_for_s2(
+        self,
+    ) -> tuple[int, np.ndarray | None, CameraPose | None, list[np.ndarray], str, str, str, str, str, int, str]:
         with self.lock:
             frame = None if self.latest_frame is None else self.latest_frame.copy()
+            pose = self.latest_pose
+            # Up to 2 older keyframes (roughly T-3s and T-1.5s) excluding the current tick
+            hist = [f.copy() for t, f in self.frame_history if (self.current_tick - t) >= 20][-2:]
             reason = self.pending_reason
             self.pending_reason = "poll"
             return (
                 self.current_tick,
                 frame,
+                pose,
+                hist,
                 self.latest_inv_summary,
+                self.latest_craftable,
+                self.latest_proprioception,
                 self.memory.format_for_planner(),
                 reason,
                 max(0, self.current_tick - self.subtask_start_tick),
@@ -173,6 +240,7 @@ class HarnessBridge:
         tick: int,
         decision: SpatialSystem2Decision | None,
         source_frame: np.ndarray,
+        source_pose: CameraPose | None,
         meta: dict[str, Any],
         reason: str,
     ) -> None:
@@ -180,10 +248,10 @@ class HarnessBridge:
             evt: dict[str, Any] = {"tick": tick, "type": "s2_call", "trigger": reason, **meta}
             if decision is not None:
                 evt["decision"] = decision.model_dump()
-                self.pending_decision = (decision, source_frame)
+                self.pending_decision = (decision, source_frame, source_pose)
             self.events.append(evt)
 
-    def consume_decision(self) -> tuple[SpatialSystem2Decision, np.ndarray] | None:
+    def consume_decision(self) -> tuple[SpatialSystem2Decision, np.ndarray, CameraPose | None] | None:
         with self.lock:
             item = self.pending_decision
             self.pending_decision = None
@@ -195,6 +263,7 @@ def s2_worker_loop(
     s2: SpatialSystem2Orchestrator,
     goal: str,
     poll_interval_sec: float,
+    rich_s2: bool = False,
 ) -> None:
     while not bridge.stop_event.is_set():
         bridge.replan_event.wait(timeout=poll_interval_sec)
@@ -202,7 +271,19 @@ def s2_worker_loop(
         if bridge.stop_event.is_set():
             break
 
-        tick, frame, inv_summary, memory_text, reason, ticks_on_subtask, policy_summary = bridge.read_for_s2()
+        (
+            tick,
+            frame,
+            pose,
+            hist_frames,
+            inv_summary,
+            craftable_text,
+            proprio_text,
+            memory_text,
+            reason,
+            ticks_on_subtask,
+            policy_summary,
+        ) = bridge.read_for_s2()
         if frame is None:
             continue
 
@@ -214,8 +295,11 @@ def s2_worker_loop(
             handoff_reason=reason,
             ticks_on_subtask=ticks_on_subtask,
             policy_summary=policy_summary,
+            history_frames=hist_frames if rich_s2 else None,
+            proprioception_text=proprio_text if rich_s2 else "",
+            craftable_text=craftable_text,
         )
-        bridge.post_decision(tick, decision, frame, meta, reason)
+        bridge.post_decision(tick, decision, frame, pose, meta, reason)
         if decision is not None:
             print(
                 f"[s2 @ tick {tick}] trigger={reason} subtask={decision.subtask_id} "
@@ -304,11 +388,16 @@ def main() -> None:
     parser.add_argument("--no-video", action="store_true", help="Skip H.264 MP4 recording (for pure control-loop profiling)")
     parser.add_argument("--reset-mem-on-goal", action="store_true", default=None, help="Reset S1 recurrent memory & prev_action on every goal switch")
     parser.add_argument("--pause-on-replan", action="store_true", default=None, help="Hold S1 still during handoff-triggered S2 replanning so O_g == O_t")
+    parser.add_argument("--no-pause-on-replan", action="store_true", help="Explicitly disable pause_on_replan (e.g. when testing --reproject-3d async)")
     parser.add_argument("--temperature", type=float, default=None, help="Override S1 sampling temperature")
     parser.add_argument("--top-p", type=float, default=None, help="Override S1 nucleus top-p sampling (0..1)")
     parser.add_argument("--deterministic", action="store_true", default=None, help="Use argmax deterministic S1 action sampling")
     parser.add_argument("--max-cam-deg", type=float, default=None, help="Clamp per-tick camera pitch/yaw delta in degrees (0 = unclamped)")
     parser.add_argument("--scan-explore", action="store_true", default=None, help="Use smooth deterministic pan-and-step scan for explore_for instead of ROCKET-3")
+    parser.add_argument("--crafting-memory", action="store_true", default=None, help="Record tool outcomes in StructuredMemory and show craftable_now to S2")
+    parser.add_argument("--ego-primitives", action="store_true", default=None, help="Enable ego-centric escape/reposition ('home') primitives (back_up, turn_left/right, level_pitch, look_down)")
+    parser.add_argument("--rich-s2", action="store_true", default=None, help="Send 3-frame temporal history + proprioception (pitch/yaw/y/disp) to S2")
+    parser.add_argument("--reproject-3d", action="store_true", default=None, help="Re-project S2 2D target point via 3D pinhole ray onto live frame")
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -329,9 +418,28 @@ def main() -> None:
     render_size = tuple(int(x) for x in sim_cfg.get("render_size", [640, 360]))
     mask_enabled = not args.no_action_mask
 
+    s1_cfg = cfg["system1"]
+    pause_on_replan = (
+        False
+        if args.no_pause_on_replan
+        else (bool(s1_cfg.get("pause_on_replan", False)) if args.pause_on_replan is None else args.pause_on_replan)
+    )
+    max_cam_deg = float(s1_cfg.get("max_cam_deg", 0.0)) if args.max_cam_deg is None else args.max_cam_deg
+    scan_explore = bool(s1_cfg.get("scan_explore", False)) if args.scan_explore is None else args.scan_explore
+    crafting_memory = bool(s2_cfg.get("crafting_memory", False)) if args.crafting_memory is None else args.crafting_memory
+    ego_primitives = bool(s1_cfg.get("ego_primitives", False)) if args.ego_primitives is None else args.ego_primitives
+    rich_s2 = bool(s2_cfg.get("rich_s2", False)) if args.rich_s2 is None else args.rich_s2
+    reproject_3d = bool(s1_cfg.get("reproject_3d", False)) if args.reproject_3d is None else args.reproject_3d
+
+    active_catalog = (
+        dict(SUBTASK_CATALOG)
+        if ego_primitives
+        else {k: v for k, v in SUBTASK_CATALOG.items() if not v.is_ego_primitive}
+    )
+
     s2 = SpatialSystem2Orchestrator(
         model=str(s2_cfg["model"]),
-        subtask_catalog=SUBTASK_CATALOG,
+        subtask_catalog=active_catalog,
         media_resolution=str(s2_cfg.get("media_resolution", "medium")),
         thinking_level=str(s2_cfg.get("thinking_level", "minimal")),
         frame_max_dim=int(s2_cfg.get("frame_max_dim", 512)),
@@ -348,10 +456,6 @@ def main() -> None:
 
     check_engine(skip_confirmation=True)
     torch.cuda.reset_peak_memory_stats()
-    s1_cfg = cfg["system1"]
-    pause_on_replan = bool(s1_cfg.get("pause_on_replan", False)) if args.pause_on_replan is None else args.pause_on_replan
-    max_cam_deg = float(s1_cfg.get("max_cam_deg", 0.0)) if args.max_cam_deg is None else args.max_cam_deg
-    scan_explore = bool(s1_cfg.get("scan_explore", False)) if args.scan_explore is None else args.scan_explore
     backend_name, agent = build_agent(
         cfg,
         args.backend,
@@ -443,12 +547,32 @@ def main() -> None:
         "s2_model": s2_cfg["model"],
         "obs_size": list(obs_size),
     })
-    bridge.update_snapshot(0, first_frame, summarize_inventory(info))
+    def _format_proprio(pose: CameraPose | None, disp_m: float) -> str:
+        if pose is None:
+            return ""
+        pitch_desc = "looking up" if pose.pitch < -25 else ("looking down" if pose.pitch > 25 else "level")
+        return f"pitch={pose.pitch:+.0f}deg ({pitch_desc}), yaw={pose.yaw:+.0f}deg, y={pose.y:.1f}, disp_subtask={disp_m:.1f}m"
+
+    def _format_craftable(inf: dict[str, Any]) -> str:
+        if not crafting_memory:
+            return ""
+        cmds = list_craftable_commands(inf)
+        return ", ".join(cmds) if cmds else "(none)"
+
+    first_pose = extract_camera_pose(info)
+    bridge.update_snapshot(
+        0,
+        first_frame,
+        summarize_inventory(info),
+        pose=first_pose,
+        craftable_text=_format_craftable(info),
+        proprioception_text=_format_proprio(first_pose, 0.0),
+    )
 
     poll_interval = float(args.poll_interval if args.poll_interval is not None else s2_cfg.get("poll_interval_sec", 5.0))
     worker = threading.Thread(
         target=s2_worker_loop,
-        args=(bridge, s2, args.goal, poll_interval),
+        args=(bridge, s2, args.goal, poll_interval, rich_s2),
         daemon=True,
     )
     worker.start()
@@ -471,6 +595,9 @@ def main() -> None:
     cam_whips_ge20 = 0
     paused_ticks = 0
     scan_ticks = 0
+    ego_ticks = 0
+    reproject_hits = 0
+    reproject_misses = 0
     waiting_for_handoff_replan = pause_on_replan
     replan_wait_start_tick = 0
     subtask_switches = 0
@@ -499,7 +626,8 @@ def main() -> None:
 
             cur_inv_counts = dict(inventory_counts(info))
             cur_inv_summary = summarize_inventory(info)
-            cur_pos = extract_player_pos(info)
+            cur_pose = extract_camera_pose(info)
+            cur_pos = (cur_pose.x, cur_pose.y, cur_pose.z) if cur_pose is not None else extract_player_pos(info)
             if cur_pos is not None and last_pos is not None:
                 step_d = float(np.hypot(cur_pos[0] - last_pos[0], cur_pos[2] - last_pos[2]))
                 if step_d < 5.0:  # ignore teleports
@@ -511,7 +639,7 @@ def main() -> None:
             dec_item = bridge.consume_decision()
             if dec_item is not None:
                 waiting_for_handoff_replan = False
-                dec, dec_frame = dec_item
+                dec, dec_frame, dec_pose = dec_item
                 if dec.target_point_yx is not None or dec.target_bbox_yxyx is not None:
                     pointing_calls += 1
 
@@ -524,6 +652,8 @@ def main() -> None:
                     cur_inv_counts = dict(inventory_counts(info))
                     cur_inv_summary = summarize_inventory(info)
                     with bridge.lock:
+                        if crafting_memory:
+                            memory.add_tool_result(tick, dec.fallback_command, ok, msg)
                         bridge.events.append({"tick": tick, "type": "tool", "cmd": dec.fallback_command, "ok": ok, "msg": msg})
                     print(f"[tool @ tick {tick}] {dec.fallback_command} -> ok={ok}: {msg}", flush=True)
 
@@ -548,19 +678,50 @@ def main() -> None:
                     with bridge.lock:
                         memory.add_record(rec)
 
-                # Apply new GoalSpec to System 1 agent
+                # Apply new GoalSpec to System 1 agent (optional 2D->3D ray re-projection onto live frame)
                 spec = get_subtask(dec.subtask_id)
-                goal_spec = GoalSpec(
-                    skill_id=spec.subtask_id,
-                    instruction=dec.observation,
-                    interaction_type=dec.interaction_type,
-                    target_point_yx=tuple(dec.target_point_yx) if dec.target_point_yx else None,
-                    target_bbox_yxyx=tuple(dec.target_bbox_yxyx) if dec.target_bbox_yxyx else None,
-                    goal_image=dec_frame,
-                    max_ticks=dec.max_ticks,
-                    metadata={"target_label": dec.target_label, "steve1_prompt": spec.fallback_text_prompt},
-                )
-                agent.set_goal(goal_spec)
+                eff_goal_frame = dec_frame
+                eff_pt = tuple(dec.target_point_yx) if dec.target_point_yx else None
+                eff_box = tuple(dec.target_bbox_yxyx) if dec.target_bbox_yxyx else None
+                reproj_used = False
+
+                if (
+                    reproject_3d
+                    and not spec.is_ego_primitive
+                    and eff_pt is not None
+                    and dec_pose is not None
+                    and cur_pose is not None
+                ):
+                    new_pt = reproject_norm_point(
+                        eff_pt,
+                        src_pose=dec_pose,
+                        dst_pose=cur_pose,
+                        range_m=4.0,
+                        width=int(render_size[0]),
+                        height=int(render_size[1]),
+                    )
+                    if new_pt is not None:
+                        reproject_hits += 1
+                        reproj_used = True
+                        eff_goal_frame = frame
+                        eff_pt = new_pt
+                        # Re-projected point is crisp on the live frame; let SAM-2 segment from the point
+                        eff_box = None
+                    else:
+                        reproject_misses += 1
+
+                if not spec.is_ego_primitive:
+                    goal_spec = GoalSpec(
+                        skill_id=spec.subtask_id,
+                        instruction=dec.observation,
+                        interaction_type=dec.interaction_type,
+                        target_point_yx=eff_pt,
+                        target_bbox_yxyx=eff_box,
+                        goal_image=eff_goal_frame,
+                        max_ticks=dec.max_ticks,
+                        metadata={"target_label": dec.target_label, "steve1_prompt": spec.fallback_text_prompt},
+                    )
+                    agent.set_goal(goal_spec)
                 subtask_switches += 1
 
                 active_subtask_id = spec.subtask_id
@@ -569,11 +730,12 @@ def main() -> None:
                 subtask_start_tick = tick
                 subtask_start_inv = dict(cur_inv_counts)
 
-                has_mask = bool(getattr(agent, "has_target_mask", False))
+                has_mask = False if spec.is_ego_primitive else bool(getattr(agent, "has_target_mask", False))
+                subtask_budget = spec.default_budget_ticks if spec.is_ego_primitive else (dec.max_ticks or spec.default_budget_ticks)
                 detector.reset_subtask(
                     tick=tick,
                     subtask_id=active_subtask_id,
-                    budget_ticks=dec.max_ticks or spec.default_budget_ticks,
+                    budget_ticks=subtask_budget,
                     initial_inventory=subtask_start_inv,
                     has_target_mask=has_mask,
                 )
@@ -602,21 +764,27 @@ def main() -> None:
                         "subtask": active_subtask_id,
                         "interaction": active_interaction,
                         "target": active_target_label,
-                        "pt": dec.target_point_yx,
-                        "box": dec.target_bbox_yxyx,
+                        "pt": list(eff_pt) if eff_pt else None,
+                        "box": list(eff_box) if eff_box else None,
                         "mask_pct": mask_pct,
+                        "reproj_3d": reproj_used,
                     })
                 print(
-                    f"[switch @ tick {tick}] {active_subtask_id} (int={active_interaction}, target={active_target_label!r}, has_mask={has_mask}, mask_area={mask_pct}%)",
+                    f"[switch @ tick {tick}] {active_subtask_id} (int={active_interaction}, target={active_target_label!r}, has_mask={has_mask}, mask_area={mask_pct}%, reproj3d={reproj_used})",
                     flush=True,
                 )
 
-            # System 1 forward pass (or hold-still during handoff replan / smooth scan during explore_for)
+            # System 1 forward pass (or hold-still during handoff replan / ego-primitive / scan)
             t_s1_0 = time.perf_counter()
+            active_spec = get_subtask(active_subtask_id)
             if waiting_for_handoff_replan and pause_on_replan and (tick - replan_wait_start_tick) < 90:
                 env_action = sim.env.action_space.no_op()
                 policy_ctx = PolicyContext()
                 paused_ticks += 1
+            elif ego_primitives and active_spec.is_ego_primitive:
+                env_action = execute_ego_primitive_action(sim, active_subtask_id, cur_pose)
+                policy_ctx = PolicyContext()
+                ego_ticks += 1
             elif scan_explore and active_subtask_id == "explore_for":
                 env_action = sim.env.action_space.no_op()
                 # Smooth active-perception scan: gentle yaw pan + forward step (4 deg/tick = 80 deg/s)
@@ -664,7 +832,15 @@ def main() -> None:
 
             # Update snapshot for background S2 thread & log 4 Hz HUD state
             if tick % 5 == 0:
-                bridge.update_snapshot(tick, frame, cur_inv_summary, policy_ctx)
+                bridge.update_snapshot(
+                    tick,
+                    frame,
+                    cur_inv_summary,
+                    policy_ctx,
+                    pose=cur_pose,
+                    craftable_text=_format_craftable(info),
+                    proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                )
                 recent_w = tick_dts[-20:] if tick_dts else [0.05]
                 recent_hz = len(recent_w) / max(1e-6, sum(recent_w))
                 with bridge.lock:
@@ -700,7 +876,15 @@ def main() -> None:
             if sig is not None and sig.should_handoff:
                 last_handoff_reason = sig.reason
                 handoff_counts[sig.reason] = handoff_counts.get(sig.reason, 0) + 1
-                bridge.update_snapshot(tick, frame, cur_inv_summary, policy_ctx)
+                bridge.update_snapshot(
+                    tick,
+                    frame,
+                    cur_inv_summary,
+                    policy_ctx,
+                    pose=cur_pose,
+                    craftable_text=_format_craftable(info),
+                    proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                )
                 bridge.request_replan(tick, sig.reason, sig.details)
                 if pause_on_replan:
                     waiting_for_handoff_replan = True
@@ -813,7 +997,14 @@ def main() -> None:
             "max_cam_deg": max_cam_deg,
             "poll_interval_sec": poll_interval,
             "scan_explore": scan_explore,
+            "crafting_memory": crafting_memory,
+            "ego_primitives": ego_primitives,
+            "rich_s2": rich_s2,
+            "reproject_3d": reproject_3d,
+            "reproject_hits": reproject_hits,
+            "reproject_misses": reproject_misses,
             "paused_ticks": paused_ticks,
+            "ego_ticks": ego_ticks,
             "scan_ticks": scan_ticks,
         },
         "camera_stability": {

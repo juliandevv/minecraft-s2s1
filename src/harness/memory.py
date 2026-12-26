@@ -60,6 +60,7 @@ class StructuredMemory:
     def __init__(self, max_records: int = 8, max_landmarks: int = 6) -> None:
         self.records: collections.deque[SubtaskRecord] = collections.deque(maxlen=max_records)
         self.landmarks: collections.deque[LandmarkSnapshot] = collections.deque(maxlen=max_landmarks)
+        self.tool_history: collections.deque[str] = collections.deque(maxlen=6)
         self.working_state: dict[str, Any] = {
             "goal": "",
             "active_subtask": "explore_for",
@@ -74,6 +75,10 @@ class StructuredMemory:
 
     def add_record(self, record: SubtaskRecord) -> None:
         self.records.append(record)
+
+    def add_tool_result(self, tick: int, command: str, ok: bool, message: str) -> None:
+        status = "OK" if ok else "FAIL"
+        self.tool_history.append(f"tick {tick}: {command} -> {status} ({message})")
 
     def update_last_record_outcome(self, outcome: str) -> None:
         """Let System 2's visual verification refine the latest subtask outcome."""
@@ -104,6 +109,11 @@ class StructuredMemory:
                 lines.append(f"- {rec.to_line()}")
         else:
             lines.append("- (none yet)")
+
+        if self.tool_history:
+            lines.append("Recent tool calls:")
+            for item in self.tool_history:
+                lines.append(f"- {item}")
 
         if self.landmarks:
             lines.append("Remembered landmarks:")

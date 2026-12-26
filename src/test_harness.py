@@ -18,6 +18,7 @@ if str(SRC_DIR) not in sys.path:
 
 from agents.masking import generate_goal_mask, resize_mask, resize_rgb  # noqa: E402
 from harness.detector import DetectorConfig, StateDetector, StepObservation  # noqa: E402
+from harness.geometry import CameraPose, reproject_norm_point  # noqa: E402
 from harness.interfaces import ActionAgent, GoalSpec, HandoffSignal, PolicyContext  # noqa: E402
 from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord  # noqa: E402
 from harness.subtasks import (  # noqa: E402
@@ -228,6 +229,29 @@ class TestStateDetector(unittest.TestCase):
                 break
         self.assertIsNotNone(triggered)
         self.assertEqual(triggered.reason, "visibility_drop")
+
+
+class TestGeometry3D(unittest.TestCase):
+    def test_reproject_identity_roundtrip(self) -> None:
+        pose = CameraPose(x=10.0, y=64.0, z=-5.0, pitch=12.0, yaw=35.0)
+        for pt in ((500, 500), (250, 700), (780, 220)):
+            out = reproject_norm_point(pt, pose, pose, range_m=4.0)
+            self.assertIsNotNone(out)
+            self.assertAlmostEqual(out[0], pt[0], delta=1)
+            self.assertAlmostEqual(out[1], pt[1], delta=1)
+
+    def test_reproject_yaw_shift_moves_point_opposite_camera_turn(self) -> None:
+        src = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+        # Turning camera right (+15 deg yaw) shifts a centered world point left (x < 500)
+        dst = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=15.0)
+        out = reproject_norm_point((500, 500), src, dst, range_m=4.0)
+        self.assertIsNotNone(out)
+        self.assertLess(out[1], 450)
+
+    def test_reproject_behind_camera_returns_none(self) -> None:
+        src = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+        dst = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=180.0)
+        self.assertIsNone(reproject_norm_point((500, 500), src, dst, range_m=4.0))
 
 
 if __name__ == "__main__":
