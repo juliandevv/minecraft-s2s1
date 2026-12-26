@@ -246,3 +246,252 @@ class System2Orchestrator:
                 return None, {"error": "429_rate_limit", "backoff_sec": backoff, "latency_ms": round(dt_ms, 1), "detail": err_str[:200]}
             self.stats.calls_err += 1
             return None, {"error": err_str[:200], "latency_ms": round(dt_ms, 1)}
+
+
+class SpatialSystem2Decision(BaseModel):
+    """HiSTEVE-style spatial System 2 decision with visual verification and 2D pointing."""
+
+    observation: str = Field(
+        description="Brief 1-sentence description of what is visible in the frame and current progress."
+    )
+    prev_outcome: Literal["succeeded", "in_progress", "failed", "none"] = Field(
+        default="none",
+        description="Visual verification of the previous subtask ('none' on the first step).",
+    )
+    subtask_id: str = Field(
+        description="Subtask ID strictly from the allowed subtask catalog."
+    )
+    interaction_type: Literal["none", "approach", "mine", "hunt", "interact"] = Field(
+        default="none",
+        description="ROCKET-3 interaction mode matching the chosen subtask.",
+    )
+    target_label: str = Field(
+        default="",
+        description="Short name of the visual target (e.g. 'oak_log', 'sheep', 'crafting_table') or '' if exploring.",
+    )
+    target_point_yx: list[int] | None = Field(
+        default=None,
+        description="Optional normalized [y, x] point in 0..1000 on the visible target, or null if not visible.",
+    )
+    target_bbox_yxyx: list[int] | None = Field(
+        default=None,
+        description="Optional normalized [ymin, xmin, ymax, xmax] bounding box in 0..1000 around the visible target, or null.",
+    )
+    fallback_command: str | None = Field(
+        default=None,
+        description="Optional deterministic tool command (e.g. 'craft:planks', 'equip:wooden_pickaxe') or null.",
+    )
+    max_ticks: int = Field(
+        default=160,
+        ge=40,
+        le=400,
+        description="Subtask tick budget (20 ticks = 1 s).",
+    )
+
+
+def _sanitize_point_yx(pt: list[int] | None) -> list[int] | None:
+    if not pt or len(pt) != 2:
+        return None
+    y, x = int(pt[0]), int(pt[1])
+    return [max(0, min(1000, y)), max(0, min(1000, x))]
+
+
+def _sanitize_bbox_yxyx(box: list[int] | None) -> list[int] | None:
+    if not box or len(box) != 4:
+        return None
+    y0, x0, y1, x1 = (max(0, min(1000, int(v))) for v in box)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    return [y0, x0, y1, x1]
+
+
+class SpatialSystem2Orchestrator:
+    """Async VLM planner producing HiSTEVE subtask + 2D spatial pointing decisions."""
+
+    def __init__(
+        self,
+        model: str,
+        subtask_catalog: dict[str, Any],
+        media_resolution: str = "medium",
+        thinking_level: str = "minimal",
+        frame_max_dim: int = 512,
+        enable_tools: bool = True,
+        env_file: str | None = ".env",
+    ) -> None:
+        if env_file and os.path.exists(env_file):
+            load_dotenv(env_file)
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY not found in environment or .env")
+
+        from google import genai
+
+        self.client = genai.Client(api_key=api_key)
+        self.model = model
+        self.subtask_catalog = dict(subtask_catalog)
+        self.media_resolution = media_resolution.upper()
+        self.thinking_level = thinking_level.upper()
+        self.frame_max_dim = frame_max_dim
+        self.enable_tools = enable_tools
+        self.stats = System2Stats()
+        self.backoff_until = 0.0
+        self._consecutive_429 = 0
+
+    def _build_config(self) -> Any:
+        from google.genai import types
+
+        res_map = {
+            "LOW": "MEDIA_RESOLUTION_LOW",
+            "MEDIUM": "MEDIA_RESOLUTION_MEDIUM",
+            "HIGH": "MEDIA_RESOLUTION_HIGH",
+        }
+        kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "response_schema": SpatialSystem2Decision,
+            "temperature": 0.2,
+        }
+        res_name = res_map.get(self.media_resolution)
+        if res_name and hasattr(types, "MediaResolution"):
+            kwargs["media_resolution"] = getattr(types.MediaResolution, res_name, res_name)
+
+        if hasattr(types, "ThinkingConfig"):
+            if "2.5" in self.model:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            else:
+                try:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=self.thinking_level)
+                except Exception:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+        return types.GenerateContentConfig(**kwargs)
+
+    def _build_prompt(
+        self,
+        goal: str,
+        inventory_summary: str,
+        memory_text: str,
+        handoff_reason: str,
+        ticks_on_subtask: int = 0,
+        policy_summary: str = "",
+    ) -> str:
+        catalog_lines = [
+            f'- "{sid}" (interaction_type="{spec.interaction_type}", default_ticks={spec.default_budget_ticks}): {spec.description}'
+            for sid, spec in self.subtask_catalog.items()
+        ]
+        catalog_str = "\n".join(catalog_lines)
+        tool_section = (
+            f"Optional fallback_command (use ONLY when crafting or equipping is needed, otherwise null):\n"
+            f"{ALLOWED_FALLBACK_HELP}\n"
+            if self.enable_tools
+            else "Always set fallback_command to null.\n"
+        )
+        policy_line = f"System 1 telemetry: {policy_summary}\n" if policy_summary else ""
+        return (
+            f"You are the System 2 spatial planner for a Minecraft survival agent.\n"
+            f"Overall objective: {goal}\n"
+            f"Handoff trigger: {handoff_reason} (current subtask elapsed={ticks_on_subtask} ticks)\n"
+            f"Ground-truth inventory: {inventory_summary}\n"
+            f"{policy_line}"
+            f"{memory_text}\n\n"
+            f"Allowed subtask catalog:\n{catalog_str}\n\n"
+            f"Instructions:\n"
+            f"1. Visually verify whether the previous subtask succeeded, is in_progress, failed, or none.\n"
+            f"2. Choose the next subtask_id from the catalog and matching interaction_type.\n"
+            f"3. If the target object/block/mob is visible in the image, provide its normalized 0..1000 "
+            f"target_point_yx=[y, x] and/or target_bbox_yxyx=[ymin, xmin, ymax, xmax] so System 1 can mask it.\n"
+            f"4. If no target is visible or the agent is stuck, choose 'explore_for' (or 'swim_escape' if in water) "
+            f"with interaction_type='none' and null target_point_yx/target_bbox_yxyx.\n"
+            f"{tool_section}"
+            f"Return valid JSON matching the schema."
+        )
+
+    def decide(
+        self,
+        frame_rgb: np.ndarray,
+        goal: str,
+        inventory_summary: str,
+        memory_text: str,
+        handoff_reason: str = "poll",
+        ticks_on_subtask: int = 0,
+        policy_summary: str = "",
+    ) -> tuple[SpatialSystem2Decision | None, dict[str, Any]]:
+        """Call the VLM once. Returns (SpatialSystem2Decision | None, meta_dict)."""
+        now = time.monotonic()
+        if now < self.backoff_until:
+            return None, {"skipped": "backoff", "remaining_sec": round(self.backoff_until - now, 1)}
+
+        from google.genai import types
+
+        jpeg_bytes = downscale_jpeg(frame_rgb, max_dim=self.frame_max_dim)
+        prompt = self._build_prompt(
+            goal=goal,
+            inventory_summary=inventory_summary,
+            memory_text=memory_text,
+            handoff_reason=handoff_reason,
+            ticks_on_subtask=ticks_on_subtask,
+            policy_summary=policy_summary,
+        )
+        cfg = self._build_config()
+
+        self.stats.calls_total += 1
+        t0 = time.perf_counter()
+        try:
+            resp = self.client.models.generate_content(
+                model=self.model,
+                contents=[
+                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                    prompt,
+                ],
+                config=cfg,
+            )
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            self.stats.latencies_ms.append(dt_ms)
+
+            usage = getattr(resp, "usage_metadata", None)
+            in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+            out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+            self.stats.input_tokens += in_tok
+            self.stats.output_tokens += out_tok
+
+            decision = (
+                resp.parsed
+                if getattr(resp, "parsed", None) is not None
+                else SpatialSystem2Decision.model_validate_json(resp.text)
+            )
+
+            # Enforce catalog membership & sanitize spatial coordinates
+            if decision.subtask_id not in self.subtask_catalog:
+                decision.subtask_id = "explore_for"
+            spec = self.subtask_catalog[decision.subtask_id]
+            decision.interaction_type = spec.interaction_type
+            decision.target_point_yx = _sanitize_point_yx(decision.target_point_yx)
+            decision.target_bbox_yxyx = _sanitize_bbox_yxyx(decision.target_bbox_yxyx)
+            if not spec.requires_target_mask:
+                decision.target_point_yx = None
+                decision.target_bbox_yxyx = None
+
+            self.stats.calls_ok += 1
+            self._consecutive_429 = 0
+            return decision, {
+                "latency_ms": round(dt_ms, 1),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "jpeg_bytes": len(jpeg_bytes),
+            }
+        except Exception as exc:
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            err_str = f"{type(exc).__name__}: {exc}"
+            self.stats.last_error = err_str[:300]
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "Quota" in err_str:
+                self.stats.calls_429 += 1
+                self._consecutive_429 += 1
+                backoff = min(30.0, 6.0 * (2 ** (self._consecutive_429 - 1)))
+                self.backoff_until = time.monotonic() + backoff
+                return None, {
+                    "error": "429_rate_limit",
+                    "backoff_sec": backoff,
+                    "latency_ms": round(dt_ms, 1),
+                    "detail": err_str[:200],
+                }
+            self.stats.calls_err += 1
+            return None, {"error": err_str[:200], "latency_ms": round(dt_ms, 1)}

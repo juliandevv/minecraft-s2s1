@@ -1,0 +1,163 @@
+"""Capability-aware subtask catalog for the HiSTEVE-style harness.
+
+Verified ROCKET-1/2/3 ``cross_view_obj_id`` mapping (from CraftJarvis/ROCKET-1
+README, MineStudio ``SEG_RE_MAP``, and CraftJarvis/ROCKET-3 ``policy.py``):
+- ``-1``: absent / null goal (maps to embedding index 0 via ``obj_id + 1``)
+- ``0``:  Hunt     (approach animals/mobs and attack/kill)
+- ``2``:  Mine     (approach and break/mine target block)
+- ``3``:  Interact (approach and right-click/use target; ``SEG_RE_MAP[1] = 3``)
+- ``4``:  Craft    (GUI cursor craft — handled deterministically by tools.py)
+- ``5``:  Switch   (hotbar switch — handled deterministically by tools.py)
+- ``6``:  Approach (navigate toward target without destructive action)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+ActionMaskProfile = Literal["gathering", "navigation", "building", "combat"]
+
+# Exact CraftJarvis ROCKET-1/2/3 cross_view_obj_id table.
+INTERACTION_TYPE_TO_ID: dict[str, int] = {
+    "none": -1,
+    "explore": -1,
+    "null": -1,
+    "hunt": 0,
+    "use": 3,        # MineStudio SEG_RE_MAP maps 1 -> 3 (interact)
+    "mine": 2,
+    "break": 2,
+    "interact": 3,
+    "place": 3,
+    "craft": 4,
+    "switch": 5,
+    "approach": 6,
+}
+
+
+@dataclass(frozen=True)
+class SubtaskSpec:
+    """Declarative capability specification for one System 2 -> System 1 subtask."""
+
+    subtask_id: str
+    description: str
+    interaction_type: str
+    interaction_id: int
+    action_mask_profile: ActionMaskProfile
+    default_budget_ticks: int
+    progress_signals: tuple[str, ...]
+    failure_signatures: tuple[str, ...]
+    completion_criterion: str
+    requires_target_mask: bool = True
+    fallback_text_prompt: str = "chop trees"
+
+
+SUBTASK_CATALOG: dict[str, SubtaskSpec] = {
+    "explore_for": SubtaskSpec(
+        subtask_id="explore_for",
+        description="Explore / look around / move to fresh terrain to locate a target.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=140,
+        progress_signals=("pose_displacement", "visual_novelty"),
+        failure_signatures=("pose_stall", "budget_expired"),
+        completion_criterion="target_visible_or_repositioned",
+        requires_target_mask=False,
+        fallback_text_prompt="climb up",
+    ),
+    "approach_target": SubtaskSpec(
+        subtask_id="approach_target",
+        description="Navigate toward a visible target point/region without mining it.",
+        interaction_type="approach",
+        interaction_id=6,
+        action_mask_profile="navigation",
+        default_budget_ticks=180,
+        progress_signals=("pose_displacement", "target_visibility", "value_increase"),
+        failure_signatures=("pose_stall", "visibility_lost", "value_stagnation", "budget_expired"),
+        completion_criterion="reached_target_proximity",
+        requires_target_mask=True,
+        fallback_text_prompt="climb up",
+    ),
+    "acquire_resource": SubtaskSpec(
+        subtask_id="acquire_resource",
+        description="Approach and mine/harvest a visible resource block (e.g. tree log, dirt, stone, ore).",
+        interaction_type="mine",
+        interaction_id=2,
+        action_mask_profile="gathering",
+        default_budget_ticks=200,
+        progress_signals=("inventory_gain", "target_visibility", "pose_displacement"),
+        failure_signatures=("attack_lock_in", "pose_stall", "visibility_lost", "value_stagnation", "budget_expired"),
+        completion_criterion="inventory_increased",
+        requires_target_mask=True,
+        fallback_text_prompt="chop trees",
+    ),
+    "hunt_target": SubtaskSpec(
+        subtask_id="hunt_target",
+        description="Pursue and attack a visible animal or mob target.",
+        interaction_type="hunt",
+        interaction_id=0,
+        action_mask_profile="combat",
+        default_budget_ticks=200,
+        progress_signals=("inventory_gain", "target_visibility", "pose_displacement"),
+        failure_signatures=("attack_lock_in", "pose_stall", "visibility_lost", "budget_expired"),
+        completion_criterion="target_defeated_or_drop_collected",
+        requires_target_mask=True,
+        fallback_text_prompt="kill sheep",
+    ),
+    "interact_target": SubtaskSpec(
+        subtask_id="interact_target",
+        description="Approach and right-click/interact with a visible workstation, door, or chest.",
+        interaction_type="interact",
+        interaction_id=3,
+        action_mask_profile="building",
+        default_budget_ticks=140,
+        progress_signals=("pose_displacement", "target_visibility"),
+        failure_signatures=("pose_stall", "visibility_lost", "budget_expired"),
+        completion_criterion="interaction_triggered",
+        requires_target_mask=True,
+        fallback_text_prompt="place dirt blocks",
+    ),
+    "place_block": SubtaskSpec(
+        subtask_id="place_block",
+        description="Place the currently held block at a visible target surface.",
+        interaction_type="interact",
+        interaction_id=3,
+        action_mask_profile="building",
+        default_budget_ticks=120,
+        progress_signals=("inventory_delta", "target_visibility"),
+        failure_signatures=("pose_stall", "budget_expired"),
+        completion_criterion="block_placed",
+        requires_target_mask=True,
+        fallback_text_prompt="place dirt blocks",
+    ),
+    "swim_escape": SubtaskSpec(
+        subtask_id="swim_escape",
+        description="Swim upward and toward shore to escape water.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=100,
+        progress_signals=("pose_displacement",),
+        failure_signatures=("pose_stall", "budget_expired"),
+        completion_criterion="exited_water",
+        requires_target_mask=False,
+        fallback_text_prompt="swim",
+    ),
+}
+
+
+def get_subtask(subtask_id: str) -> SubtaskSpec:
+    """Look up a ``SubtaskSpec`` by ID, defaulting to ``explore_for`` if unknown."""
+    return SUBTASK_CATALOG.get(subtask_id, SUBTASK_CATALOG["explore_for"])
+
+
+def resolve_interaction_id(interaction_type: str | None, subtask_id: str | None = None) -> int:
+    """Resolve an interaction type string (or fallback subtask) to ROCKET ``obj_id``."""
+    if interaction_type:
+        key = interaction_type.strip().lower()
+        if key in INTERACTION_TYPE_TO_ID:
+            return INTERACTION_TYPE_TO_ID[key]
+    if subtask_id and subtask_id in SUBTASK_CATALOG:
+        return SUBTASK_CATALOG[subtask_id].interaction_id
+    return -1

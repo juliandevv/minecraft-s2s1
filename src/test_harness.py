@@ -1,0 +1,237 @@
+"""Unit tests for the portable HiSTEVE harness and goal mask generator.
+
+Runs locally without CUDA, MineStudio, or network access.
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+# Ensure src/ is on sys.path when invoked from repo root
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from agents.masking import generate_goal_mask, resize_mask, resize_rgb  # noqa: E402
+from harness.detector import DetectorConfig, StateDetector, StepObservation  # noqa: E402
+from harness.interfaces import ActionAgent, GoalSpec, HandoffSignal, PolicyContext  # noqa: E402
+from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord  # noqa: E402
+from harness.subtasks import (  # noqa: E402
+    INTERACTION_TYPE_TO_ID,
+    SUBTASK_CATALOG,
+    get_subtask,
+    resolve_interaction_id,
+)
+
+
+class DummyAgent:
+    """Minimal ActionAgent implementation to verify protocol compliance."""
+
+    def __init__(self) -> None:
+        self.goal: GoalSpec | None = None
+        self.reset_called = False
+
+    def reset(self) -> None:
+        self.reset_called = True
+        self.goal = None
+
+    def set_goal(self, goal: GoalSpec) -> None:
+        self.goal = goal
+
+    def act(self, obs: dict) -> tuple[dict, PolicyContext]:
+        return {"noop": 1}, PolicyContext(value=0.5, visibility=0.9)
+
+
+class TestSubtasks(unittest.TestCase):
+    def test_rocket3_interaction_ids(self) -> None:
+        # Verified against CraftJarvis/ROCKET-1 README + MineStudio SEG_RE_MAP + ROCKET-3 policy.py
+        self.assertEqual(INTERACTION_TYPE_TO_ID["none"], -1)
+        self.assertEqual(INTERACTION_TYPE_TO_ID["hunt"], 0)
+        self.assertEqual(INTERACTION_TYPE_TO_ID["mine"], 2)
+        self.assertEqual(INTERACTION_TYPE_TO_ID["interact"], 3)
+        self.assertEqual(INTERACTION_TYPE_TO_ID["use"], 3)
+        self.assertEqual(INTERACTION_TYPE_TO_ID["craft"], 4)
+        self.assertEqual(INTERACTION_TYPE_TO_ID["switch"], 5)
+        self.assertEqual(INTERACTION_TYPE_TO_ID["approach"], 6)
+
+    def test_catalog_entries(self) -> None:
+        required = {
+            "explore_for",
+            "approach_target",
+            "acquire_resource",
+            "hunt_target",
+            "interact_target",
+            "place_block",
+            "swim_escape",
+        }
+        self.assertTrue(required.issubset(SUBTASK_CATALOG.keys()))
+        self.assertEqual(get_subtask("acquire_resource").interaction_id, 2)
+        self.assertEqual(get_subtask("approach_target").interaction_id, 6)
+        self.assertEqual(get_subtask("hunt_target").interaction_id, 0)
+        self.assertEqual(get_subtask("interact_target").interaction_id, 3)
+        self.assertEqual(get_subtask("explore_for").interaction_id, -1)
+        self.assertEqual(resolve_interaction_id("mine"), 2)
+        self.assertEqual(resolve_interaction_id(None, "hunt_target"), 0)
+
+    def test_action_agent_protocol(self) -> None:
+        agent = DummyAgent()
+        self.assertIsInstance(agent, ActionAgent)
+        agent.reset()
+        agent.set_goal(GoalSpec(skill_id="acquire_resource", instruction="chop", interaction_type="mine"))
+        act, ctx = agent.act({"image": np.zeros((224, 224, 3), dtype=np.uint8)})
+        self.assertEqual(act["noop"], 1)
+        self.assertAlmostEqual(ctx.visibility or 0.0, 0.9)
+
+
+class TestMasking(unittest.TestCase):
+    def test_bbox_mask_generation(self) -> None:
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        mask = generate_goal_mask(frame, target_bbox_yxyx=(250, 250, 750, 750), out_size=(224, 224))
+        self.assertEqual(mask.shape, (224, 224))
+        self.assertEqual(mask.dtype, np.uint8)
+        self.assertEqual(set(np.unique(mask).tolist()), {0, 1})
+        self.assertEqual(mask[112, 112], 1)
+        self.assertEqual(mask[5, 5], 0)
+
+    def test_point_mask_color_aware(self) -> None:
+        frame = np.zeros((224, 224, 3), dtype=np.uint8)
+        frame[80:140, 90:130] = [139, 90, 43]  # brown tree trunk
+        mask = generate_goal_mask(frame, target_point_yx=(500, 500), out_size=(224, 224))
+        self.assertEqual(mask.shape, (224, 224))
+        self.assertEqual(mask[112, 112], 1)
+        self.assertEqual(mask[10, 10], 0)
+        self.assertGreater(int(mask.sum()), 200)
+
+    def test_empty_mask_when_no_prompt(self) -> None:
+        mask = generate_goal_mask(None, target_point_yx=None, target_bbox_yxyx=None, out_size=(224, 224))
+        self.assertEqual(mask.shape, (224, 224))
+        self.assertEqual(int(mask.sum()), 0)
+
+    def test_resize_helpers(self) -> None:
+        rgb = np.full((128, 128, 3), 200, dtype=np.uint8)
+        out = resize_rgb(rgb, (224, 224))
+        self.assertEqual(out.shape, (224, 224, 3))
+        m = np.ones((64, 64), dtype=np.uint8)
+        out_m = resize_mask(m, (224, 224))
+        self.assertEqual(out_m.shape, (224, 224))
+        self.assertEqual(int(out_m.sum()), 224 * 224)
+
+
+class TestMemory(unittest.TestCase):
+    def test_structured_memory_formatting(self) -> None:
+        mem = StructuredMemory(max_records=3, max_landmarks=2)
+        mem.update_working_state(active_subtask="acquire_resource", active_target="oak_log", position_xyz=(1.0, 64.0, -2.5))
+        mem.add_record(
+            SubtaskRecord(
+                tick_start=0,
+                tick_end=100,
+                subtask_id="acquire_resource",
+                target_label="oak_log",
+                interaction_type="mine",
+                outcome="succeeded",
+                handoff_reason="inventory_gain",
+                inv_delta={"oak_log": 2},
+                displacement_m=3.4,
+            )
+        )
+        mem.add_landmark(LandmarkSnapshot(tick=50, label="birch_tree", position_xyz=(4.0, 64.0, 2.0), note="forest edge"))
+        text = mem.format_for_planner()
+        self.assertIn("acquire_resource", text)
+        self.assertIn("oak_log:+2", text)
+        self.assertIn("birch_tree", text)
+
+
+class TestStateDetector(unittest.TestCase):
+    def test_inventory_gain_triggers_completion(self) -> None:
+        det = StateDetector()
+        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=200, initial_inventory={"oak_log": 0})
+        sig = det.update(StepObservation(tick=10, position_xyz=(0, 64, 0), inventory_counts={"oak_log": 1}))
+        self.assertIsInstance(sig, HandoffSignal)
+        self.assertTrue(sig.should_handoff)
+        self.assertEqual(sig.reason, "inventory_gain")
+
+    def test_budget_expiry(self) -> None:
+        det = StateDetector()
+        det.reset_subtask(tick=0, subtask_id="explore_for", budget_ticks=50, initial_inventory={})
+        sig = det.update(StepObservation(tick=50, position_xyz=(10, 64, 0), inventory_counts={}))
+        self.assertTrue(sig.should_handoff)
+        self.assertEqual(sig.reason, "budget_expired")
+
+    def test_attack_lock_in(self) -> None:
+        cfg = DetectorConfig(attack_window_ticks=40, min_ticks_before_failure=30, pose_window_ticks=120)
+        det = StateDetector(cfg)
+        det.reset_subtask(tick=0, subtask_id="acquire_resource", budget_ticks=200, initial_inventory={})
+        triggered = None
+        for t in range(50):
+            sig = det.update(StepObservation(tick=t, position_xyz=(t * 0.1, 64, 0), inventory_counts={}, attack_active=True))
+            if sig.should_handoff:
+                triggered = sig
+                break
+        self.assertIsNotNone(triggered)
+        self.assertEqual(triggered.reason, "attack_lock_in")
+
+    def test_pose_stall(self) -> None:
+        cfg = DetectorConfig(pose_window_ticks=50, min_displacement_m=1.0, min_ticks_before_failure=30)
+        det = StateDetector(cfg)
+        det.reset_subtask(tick=0, subtask_id="explore_for", budget_ticks=200, initial_inventory={})
+        triggered = None
+        for t in range(60):
+            sig = det.update(StepObservation(tick=t, position_xyz=(0.1, 64.0, 0.1), inventory_counts={}))
+            if sig.should_handoff:
+                triggered = sig
+                break
+        self.assertIsNotNone(triggered)
+        self.assertEqual(triggered.reason, "pose_stall")
+
+    def test_visibility_lost(self) -> None:
+        cfg = DetectorConfig(vis_low_threshold=0.15, vis_low_ticks=20, min_ticks_before_failure=15, pose_window_ticks=120)
+        det = StateDetector(cfg)
+        det.reset_subtask(tick=0, subtask_id="approach_target", budget_ticks=200, initial_inventory={}, has_target_mask=True)
+        triggered = None
+        for t in range(30):
+            sig = det.update(
+                StepObservation(
+                    tick=t,
+                    position_xyz=(t * 0.2, 64.0, 0.0),
+                    inventory_counts={},
+                    policy_ctx=PolicyContext(value=0.5 + t * 0.01, visibility=0.05),
+                )
+            )
+            if sig.should_handoff:
+                triggered = sig
+                break
+        self.assertIsNotNone(triggered)
+        self.assertEqual(triggered.reason, "visibility_lost")
+
+    def test_value_stagnation(self) -> None:
+        cfg = DetectorConfig(
+            value_window_ticks=40,
+            value_stagnation_eps=0.05,
+            min_ticks_before_failure=30,
+            pose_window_ticks=200,
+        )
+        det = StateDetector(cfg)
+        det.reset_subtask(tick=0, subtask_id="approach_target", budget_ticks=200, initial_inventory={}, has_target_mask=False)
+        triggered = None
+        for t in range(50):
+            sig = det.update(
+                StepObservation(
+                    tick=t,
+                    position_xyz=(0.0, 64.0, 0.0),
+                    inventory_counts={},
+                    policy_ctx=PolicyContext(value=0.42, visibility=0.8),
+                )
+            )
+            if sig.should_handoff:
+                triggered = sig
+                break
+        self.assertIsNotNone(triggered)
+        self.assertEqual(triggered.reason, "value_stagnation")
+
+
+if __name__ == "__main__":
+    unittest.main()

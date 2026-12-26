@@ -1,0 +1,45 @@
+# ROCKET-3 + Portable HiSTEVE Harness configuration.
+# Use `--backend steve1` on src/run_agent.py for A/B comparison with STEVE-1.
+
+[sim]
+target_hz = 20
+obs_size = [224, 224]          # ROCKET-3 native 224x224 ViT-B/16 + ViT-tiny/16 input
+render_size = [640, 360]       # cap render resolution to preserve VRAM & thermals
+gpu_render = false             # headless Xvfb on WSL2
+max_episode_ticks = 6000       # 5 minutes at 20 Hz
+
+[system1]
+backend = "rocket3"            # "rocket3" | "steve1"
+repo_id = "CraftJarvis/ROCKET-3-1.5x"
+filename = "rocket3.ckpt"
+dtype = "bf16"                 # bf16 autocast on RTX 3500 Ada tensor cores
+deterministic = false
+reset_memory_on_goal = false
+use_sam2 = false
+# STEVE-1 fallback parameters (used only when backend = "steve1")
+steve1_checkpoint = "CraftJarvis/MineStudio_STEVE-1.official"
+cfg_lambda = 3.5
+
+[system2]
+provider = "google-genai"
+model = "gemini-3.5-flash-lite"
+media_resolution = "medium"    # 560 img tokens
+thinking_level = "minimal"     # keep p95 latency ~1-2s
+poll_interval_sec = 5.0        # periodic backup poll (StateDetector also wakes S2 early)
+frame_max_dim = 512
+max_records = 8
+max_landmarks = 6
+
+[detector]
+pose_window_ticks = 80         # 4.0s at 20 Hz
+min_displacement_m = 1.0
+attack_window_ticks = 60       # 3.0s at 20 Hz
+attack_rate_threshold = 0.85
+vis_low_threshold = 0.15
+vis_low_ticks = 50             # 2.5s sustained low visibility
+vis_drop_delta = 0.45
+vis_drop_sustain_ticks = 12
+value_window_ticks = 80
+value_stagnation_eps = 0.05
+cooldown_ticks = 40
+min_ticks_before_failure = 40
