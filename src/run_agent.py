@@ -31,11 +31,12 @@ import urllib3.util.connection as urllib3_cn
 from adapters import MineStudioAdapter
 from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
+from harness.bridge import HarnessBridge, should_pause_on_trigger, should_wake_s2_on_s3
 from harness.detector import DetectorConfig, StateDetector, StepObservation
-from harness.geometry import CameraPose, reproject_norm_point
+from harness.geometry import CameraPose, maybe_reproject_target
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, PolicyContext
 from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord, make_landmark_thumb
-from harness.subtasks import SUBTASK_CATALOG, get_subtask
+from harness.subtasks import SUBTASK_CATALOG, build_active_catalog, get_subtask
 from local_s2 import LocalTacticalS2
 from system2 import (
     SpatialSystem2Decision,
@@ -82,189 +83,6 @@ def load_config(path: Path) -> dict[str, Any]:
         return tomllib.load(f)
 
 
-class HarnessBridge:
-    """Thread-safe bridge between the 20 Hz System 1 loop and async System 2 worker."""
-
-    def __init__(self, memory: StructuredMemory) -> None:
-        self.lock = threading.Lock()
-        self.replan_event = threading.Event()
-        self.s3_replan_event = threading.Event()
-        self.stop_event = threading.Event()
-
-        self.memory = memory
-        self.current_tick: int = 0
-        self.subtask_start_tick: int = 0
-        self.latest_frame: np.ndarray | None = None
-        self.latest_pose: CameraPose | None = None
-        self.frame_history: list[tuple[int, np.ndarray]] = []
-        self.latest_inv_summary: str = "empty"
-        self.latest_craftable: str = ""
-        self.latest_proprioception: str = ""
-        self.latest_policy_summary: str = ""
-        self.pending_reason: str = "init"
-        self.s3_pending_reason: str = "init"
-        self.last_s3_escalate_tick: int = -10_000
-        self.current_directive: str = ""
-        self.current_target_hint: str = ""
-
-        self.pending_decision: tuple[SpatialSystem2Decision, np.ndarray, CameraPose | None] | None = None
-        self.pending_s3_decision: StrategicSystem3Decision | None = None
-        self.events: list[dict[str, Any]] = []
-
-    def update_snapshot(
-        self,
-        tick: int,
-        frame: np.ndarray,
-        inv_summary: str,
-        policy_ctx: PolicyContext | None = None,
-        pose: CameraPose | None = None,
-        craftable_text: str = "",
-        proprioception_text: str = "",
-        policy_summary: str = "",
-    ) -> None:
-        with self.lock:
-            self.current_tick = tick
-            self.latest_frame = frame
-            self.latest_pose = pose
-            if not self.frame_history or (tick - self.frame_history[-1][0]) >= 25:
-                self.frame_history.append((tick, frame.copy()))
-                if len(self.frame_history) > 4:
-                    self.frame_history.pop(0)
-            self.latest_inv_summary = inv_summary
-            self.latest_craftable = craftable_text
-            self.latest_proprioception = proprioception_text
-            if policy_summary:
-                self.latest_policy_summary = policy_summary
-            elif policy_ctx is not None and (policy_ctx.value is not None or policy_ctx.visibility is not None):
-                v_str = f"{policy_ctx.value:.3f}" if policy_ctx.value is not None else "n/a"
-                vis_str = f"{policy_ctx.visibility:.3f}" if policy_ctx.visibility is not None else "n/a"
-                self.latest_policy_summary = f"vpred={v_str}, target_visibility={vis_str}"
-
-    def request_replan(self, tick: int, reason: str, details: dict[str, Any] | None = None) -> None:
-        with self.lock:
-            self.pending_reason = reason
-            self.memory.update_working_state(last_handoff_reason=reason)
-            self.events.append({"tick": tick, "type": "handoff_trigger", "reason": reason, **(details or {})})
-        self.replan_event.set()
-
-    def read_for_s2(
-        self,
-    ) -> tuple[int, np.ndarray | None, CameraPose | None, list[np.ndarray], str, str, str, str, str, int, str]:
-        with self.lock:
-            frame = None if self.latest_frame is None else self.latest_frame.copy()
-            pose = self.latest_pose
-            # Up to 2 older keyframes (roughly T-3s and T-1.5s) excluding the current tick
-            hist = [f.copy() for t, f in self.frame_history if (self.current_tick - t) >= 20][-2:]
-            reason = self.pending_reason
-            self.pending_reason = "poll"
-            return (
-                self.current_tick,
-                frame,
-                pose,
-                hist,
-                self.latest_inv_summary,
-                self.latest_craftable,
-                self.latest_proprioception,
-                self.memory.format_for_planner(current_pose=pose),
-                reason,
-                max(0, self.current_tick - self.subtask_start_tick),
-                self.latest_policy_summary,
-            )
-
-    def post_decision(
-        self,
-        tick: int,
-        decision: SpatialSystem2Decision | None,
-        source_frame: np.ndarray,
-        source_pose: CameraPose | None,
-        meta: dict[str, Any],
-        reason: str,
-    ) -> None:
-        with self.lock:
-            evt: dict[str, Any] = {"tick": tick, "type": "s2_call", "trigger": reason, **meta}
-            if decision is not None:
-                evt["decision"] = decision.model_dump()
-                self.pending_decision = (decision, source_frame, source_pose)
-            self.events.append(evt)
-
-    def consume_decision(self) -> tuple[SpatialSystem2Decision, np.ndarray, CameraPose | None] | None:
-        with self.lock:
-            item = self.pending_decision
-            self.pending_decision = None
-            return item
-
-    def set_directive(self, directive: str, target_hint: str = "") -> None:
-        with self.lock:
-            self.current_directive = directive
-            self.current_target_hint = target_hint
-
-    def get_directive(self) -> tuple[str, str]:
-        with self.lock:
-            return self.current_directive, self.current_target_hint
-
-    def request_s3_replan(self, tick: int, reason: str) -> None:
-        with self.lock:
-            self.s3_pending_reason = reason
-            self.events.append({"tick": tick, "type": "s3_trigger", "reason": reason})
-        self.s3_replan_event.set()
-
-    def read_for_local_s2(
-        self,
-    ) -> tuple[int, np.ndarray | None, CameraPose | None, str, str, str, str, int, str]:
-        with self.lock:
-            frame = None if self.latest_frame is None else self.latest_frame.copy()
-            pose = self.latest_pose
-            reason = self.pending_reason
-            self.pending_reason = "poll"
-            return (
-                self.current_tick,
-                frame,
-                pose,
-                self.latest_inv_summary,
-                self.latest_proprioception,
-                self.memory.format_compact_for_local_s2(max_records=2),
-                reason,
-                max(0, self.current_tick - self.subtask_start_tick),
-                self.latest_policy_summary,
-            )
-
-    def read_for_s3(self) -> tuple[int, np.ndarray | None, str, str, str, str, str, str]:
-        with self.lock:
-            frame = None if self.latest_frame is None else self.latest_frame.copy()
-            reason = self.s3_pending_reason
-            self.s3_pending_reason = "poll"
-            return (
-                self.current_tick,
-                frame,
-                self.current_directive,
-                self.latest_inv_summary,
-                self.latest_craftable,
-                self.latest_proprioception,
-                self.memory.format_for_planner(current_pose=self.latest_pose),
-                reason,
-            )
-
-    def post_s3_decision(
-        self,
-        tick: int,
-        decision: StrategicSystem3Decision | None,
-        meta: dict[str, Any],
-        reason: str,
-    ) -> None:
-        with self.lock:
-            evt: dict[str, Any] = {"tick": tick, "type": "s3_call", "trigger": reason, **meta}
-            if decision is not None:
-                evt["decision"] = decision.model_dump()
-                self.pending_s3_decision = decision
-            self.events.append(evt)
-
-    def consume_s3_decision(self) -> StrategicSystem3Decision | None:
-        with self.lock:
-            dec = self.pending_s3_decision
-            self.pending_s3_decision = None
-            return dec
-
-
 def local_s2_worker_loop(
     bridge: HarnessBridge,
     local_s2: LocalTacticalS2,
@@ -287,6 +105,7 @@ def local_s2_worker_loop(
             reason,
             ticks_on_subtask,
             policy_summary,
+            gen,
         ) = bridge.read_for_local_s2()
         if frame is None:
             continue
@@ -304,17 +123,12 @@ def local_s2_worker_loop(
             policy_summary=policy_summary,
             proprioception_text=proprio_text,
         )
-        bridge.post_decision(tick, decision, frame, pose, meta, reason)
+        bridge.post_decision(tick, decision, frame, pose, meta, reason, gen=gen)
         if decision is not None:
-            if (
-                meta.get("needs_s3")
-                and reason != "s3_directive_update"
-                and (tick - bridge.last_s3_escalate_tick) >= 200
-            ):
-                bridge.last_s3_escalate_tick = tick
-                bridge.request_s3_replan(tick, "s2_escalate")
+            if meta.get("needs_s3") and reason != "s3_directive_update":
+                bridge.try_escalate_s3(tick, cooldown_ticks=200)
             print(
-                f"[local-s2 @ tick {tick}] trigger={reason} subtask={decision.subtask_id} "
+                f"[local-s2 @ tick {tick}] trigger={reason} gen={gen} subtask={decision.subtask_id} "
                 f"int={decision.interaction_type} target={decision.target_label!r} "
                 f"pt_yx={decision.target_point_yx} (raw_xy={meta.get('raw_point_xy')}) "
                 f"prev={decision.prev_outcome} needs_s3={meta.get('needs_s3')} "
@@ -399,6 +213,7 @@ def s2_worker_loop(
             reason,
             ticks_on_subtask,
             policy_summary,
+            gen,
         ) = bridge.read_for_s2()
         if frame is None:
             continue
@@ -415,7 +230,7 @@ def s2_worker_loop(
             proprioception_text=proprio_text if rich_s2 else "",
             craftable_text=craftable_text,
         )
-        bridge.post_decision(tick, decision, frame, pose, meta, reason)
+        bridge.post_decision(tick, decision, frame, pose, meta, reason, gen=gen)
         if decision is not None:
             print(
                 f"[s2 @ tick {tick}] trigger={reason} subtask={decision.subtask_id} "
@@ -505,10 +320,13 @@ def main() -> None:
     parser.add_argument("--reset-mem-on-goal", action="store_true", default=None, help="Reset S1 recurrent memory & prev_action on every goal switch")
     parser.add_argument("--pause-on-replan", action="store_true", default=None, help="Hold S1 still during handoff-triggered S2 replanning so O_g == O_t")
     parser.add_argument("--no-pause-on-replan", action="store_true", help="Explicitly disable pause_on_replan (e.g. when testing --reproject-3d async)")
+    parser.add_argument("--soft-replan-no-pause", action="store_true", default=None, help="RTC-inspired continuous execution: only pause S1 on hard triggers, not soft proactive triggers")
+    parser.add_argument("--no-soft-replan-no-pause", action="store_true", help="Disable soft_replan_no_pause")
     parser.add_argument("--temperature", type=float, default=None, help="Override S1 sampling temperature")
     parser.add_argument("--top-p", type=float, default=None, help="Override S1 nucleus top-p sampling (0..1)")
     parser.add_argument("--deterministic", action="store_true", default=None, help="Use argmax deterministic S1 action sampling")
     parser.add_argument("--max-cam-deg", type=float, default=None, help="Clamp per-tick camera pitch/yaw delta in degrees (0 = unclamped)")
+    parser.add_argument("--cam-ema-alpha", type=float, default=None, help="Optional camera slew EMA smoothing factor in [0, 1) (0 = disabled)")
     parser.add_argument("--scan-explore", action="store_true", default=None, help="Use smooth deterministic pan-and-step scan for explore_for instead of ROCKET-3")
     parser.add_argument("--crafting-memory", action="store_true", default=None, help="Record tool outcomes in StructuredMemory and show craftable_now to S2")
     parser.add_argument("--ego-primitives", action="store_true", default=None, help="Enable ego-centric escape/reposition ('home') primitives (back_up, turn_left/right, level_pitch, look_down)")
@@ -541,17 +359,27 @@ def main() -> None:
         if args.no_pause_on_replan
         else (bool(s1_cfg.get("pause_on_replan", False)) if args.pause_on_replan is None else args.pause_on_replan)
     )
+    soft_replan_no_pause = (
+        False
+        if args.no_soft_replan_no_pause
+        else (
+            bool(s1_cfg.get("soft_replan_no_pause", False))
+            if args.soft_replan_no_pause is None
+            else args.soft_replan_no_pause
+        )
+    )
     max_cam_deg = float(s1_cfg.get("max_cam_deg", 0.0)) if args.max_cam_deg is None else args.max_cam_deg
+    cam_ema_alpha = float(s1_cfg.get("cam_ema_alpha", 0.0)) if args.cam_ema_alpha is None else args.cam_ema_alpha
     scan_explore = bool(s1_cfg.get("scan_explore", False)) if args.scan_explore is None else args.scan_explore
     crafting_memory = bool(s2_cfg.get("crafting_memory", False)) if args.crafting_memory is None else args.crafting_memory
     ego_primitives = bool(s1_cfg.get("ego_primitives", False)) if args.ego_primitives is None else args.ego_primitives
+    include_use_subtasks = bool(s1_cfg.get("include_use_subtasks", False))
     rich_s2 = bool(s2_cfg.get("rich_s2", False)) if args.rich_s2 is None else args.rich_s2
     reproject_3d = bool(s1_cfg.get("reproject_3d", False)) if args.reproject_3d is None else args.reproject_3d
 
-    active_catalog = (
-        dict(SUBTASK_CATALOG)
-        if ego_primitives
-        else {k: v for k, v in SUBTASK_CATALOG.items() if not v.is_ego_primitive}
+    active_catalog = build_active_catalog(
+        ego_primitives=ego_primitives,
+        include_use_subtasks=include_use_subtasks,
     )
 
     local_s2_cfg = cfg.get("system2_local", {})
@@ -571,7 +399,7 @@ def main() -> None:
             subtask_catalog=local_catalog,
             frame_max_dim=int(local_s2_cfg.get("frame_max_dim", 512)),
             jpeg_quality=int(local_s2_cfg.get("jpeg_quality", 80)),
-            max_tokens=int(local_s2_cfg.get("max_tokens", 96)),
+            max_tokens=int(local_s2_cfg.get("max_tokens", 144)),
             timeout_sec=float(local_s2_cfg.get("timeout_sec", 10.0)),
         )
         if not local_s2.health_check():
@@ -670,8 +498,13 @@ def main() -> None:
             vis_low_ticks=int(det_cfg_raw.get("vis_low_ticks", 50)),
             vis_drop_delta=float(det_cfg_raw.get("vis_drop_delta", 0.45)),
             vis_drop_sustain_ticks=int(det_cfg_raw.get("vis_drop_sustain_ticks", 12)),
-            val_drop_delta=float(det_cfg_raw.get("val_drop_delta", 0.75)),
+            val_drop_delta=float(det_cfg_raw.get("val_drop_delta", 0.45)),
             val_drop_sustain_ticks=int(det_cfg_raw.get("val_drop_sustain_ticks", 30)),
+            stall_window_ticks=int(det_cfg_raw.get("stall_window_ticks", 40)),
+            stall_min_disp_m=float(det_cfg_raw.get("stall_min_disp_m", 0.35)),
+            stall_inv_suppress_ticks=int(det_cfg_raw.get("stall_inv_suppress_ticks", 40)),
+            hazard_health_drop=float(det_cfg_raw.get("hazard_health_drop", 1.0)),
+            hazard_water_ticks=int(det_cfg_raw.get("hazard_water_ticks", 30)),
             cooldown_ticks=int(det_cfg_raw.get("cooldown_ticks", 40)),
             min_ticks_before_failure=int(det_cfg_raw.get("min_ticks_before_failure", 40)),
             min_inv_gain_for_handoff=int(det_cfg_raw.get("min_inv_gain_for_handoff", 1)),
@@ -736,7 +569,7 @@ def main() -> None:
         worker.start()
         s3_worker.start()
         bridge.request_s3_replan(0, "init")
-        bridge.request_replan(0, "init")
+        init_gen = bridge.request_replan(0, "init")
     else:
         assert s2 is not None
         worker = threading.Thread(
@@ -745,7 +578,7 @@ def main() -> None:
             daemon=True,
         )
         worker.start()
-        bridge.request_replan(0, "init")
+        init_gen = bridge.request_replan(0, "init")
 
     last_s3_inv_counts = env.inventory_counts()
     last_s3_craftable = _format_craftable()
@@ -775,8 +608,10 @@ def main() -> None:
     ego_ticks = 0
     reproject_hits = 0
     reproject_misses = 0
-    waiting_for_handoff_replan = pause_on_replan
+    waiting_for_handoff_replan = should_pause_on_trigger("init", pause_on_replan, soft_replan_no_pause)
+    waiting_gen = init_gen if waiting_for_handoff_replan else 0
     replan_wait_start_tick = 0
+    goal_completed = False
     subtask_switches = 0
     tool_calls = 0
     handoff_counts: dict[str, int] = {}
@@ -835,7 +670,7 @@ def main() -> None:
 
                 s3_dec = bridge.consume_s3_decision()
                 if s3_dec is not None:
-                    _prev_dir, prev_hint = bridge.get_directive()
+                    prev_dir, prev_hint = bridge.get_directive()
                     bridge.set_directive(s3_dec.tactical_directive, s3_dec.target_hint)
                     any_tool_ok = False
                     if s3_dec.fallback_commands and not args.no_tools:
@@ -854,14 +689,28 @@ def main() -> None:
                         last_s3_inv_counts = dict(cur_inv_counts)
                         last_s3_craftable = _format_craftable()
                         last_s3_inv_trigger_tick = tick
-                    hint_changed = bool(
-                        s3_dec.target_hint
-                        and prev_hint
-                        and s3_dec.target_hint.strip().lower() != prev_hint.strip().lower()
-                    )
-                    # Only interrupt S1/S2 when a tool ran or the strategic target class changed
-                    # (never on mere wording changes, which caused S2<->S3 ping-pong loops).
-                    if any_tool_ok or hint_changed:
+                    if s3_dec.goal_complete:
+                        goal_completed = True
+                        with bridge.lock:
+                            bridge.events.append({
+                                "tick": tick,
+                                "type": "goal_complete",
+                                "observation": s3_dec.observation,
+                                "inventory": cur_inv_summary,
+                            })
+                        print(
+                            f"[s3 @ tick {tick}] GOAL COMPLETE: {s3_dec.observation} | inv={cur_inv_summary}",
+                            flush=True,
+                        )
+                        break
+                    # Wake S2 on tool execution, first non-empty directive/hint, or target class change
+                    if should_wake_s2_on_s3(
+                        prev_dir,
+                        prev_hint,
+                        s3_dec.tactical_directive,
+                        s3_dec.target_hint,
+                        any_tool_ok=any_tool_ok,
+                    ):
                         bridge.update_snapshot(
                             tick,
                             frame,
@@ -870,13 +719,30 @@ def main() -> None:
                             craftable_text=_format_craftable(),
                             proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                         )
-                        bridge.request_replan(tick, "s3_directive_update")
+                        s3_gen = bridge.request_replan(tick, "s3_directive_update")
+                        if should_pause_on_trigger("s3_directive_update", pause_on_replan, soft_replan_no_pause):
+                            waiting_for_handoff_replan = True
+                            waiting_gen = s3_gen
+                            replan_wait_start_tick = tick
 
             # Consume any new System 2 decision (non-blocking)
             dec_item = bridge.consume_decision()
             if dec_item is not None:
-                waiting_for_handoff_replan = False
-                dec, dec_frame, dec_pose = dec_item
+                dec, dec_frame, dec_pose, dec_gen = dec_item
+                if waiting_for_handoff_replan and dec_gen < waiting_gen:
+                    with bridge.lock:
+                        bridge.events.append({
+                            "tick": tick,
+                            "type": "stale_decision_dropped",
+                            "dec_gen": dec_gen,
+                            "waiting_gen": waiting_gen,
+                        })
+                    dec_item = None
+                elif dec_gen >= waiting_gen:
+                    waiting_for_handoff_replan = False
+
+            if dec_item is not None:
+                dec, dec_frame, dec_pose, dec_gen = dec_item
                 if dec.target_point_yx is not None or dec.target_bbox_yxyx is not None:
                     pointing_calls += 1
 
@@ -919,29 +785,21 @@ def main() -> None:
                 eff_box = tuple(dec.target_bbox_yxyx) if dec.target_bbox_yxyx else None
                 reproj_used = False
 
-                if (
-                    reproject_3d
-                    and not spec.is_ego_primitive
-                    and eff_pt is not None
-                    and dec_pose is not None
-                    and cur_pose is not None
-                ):
-                    new_pt = reproject_norm_point(
-                        eff_pt,
-                        src_pose=dec_pose,
-                        dst_pose=cur_pose,
-                        range_m=4.0,
+                if reproject_3d and not spec.is_ego_primitive:
+                    eff_goal_frame, eff_pt, eff_box, reproj_used, reproj_status = maybe_reproject_target(
+                        dec_frame=dec_frame,
+                        live_frame=frame,
+                        eff_pt=eff_pt,
+                        eff_box=eff_box,
+                        dec_pose=dec_pose,
+                        cur_pose=cur_pose,
                         width=int(render_size[0]),
                         height=int(render_size[1]),
+                        range_m=4.0,
                     )
-                    if new_pt is not None:
+                    if reproj_status == "hit":
                         reproject_hits += 1
-                        reproj_used = True
-                        eff_goal_frame = frame
-                        eff_pt = new_pt
-                        # Re-projected point is crisp on the live frame; let SAM-2 segment from the point
-                        eff_box = None
-                    else:
+                    elif reproj_status == "miss":
                         reproject_misses += 1
 
                 if not spec.is_ego_primitive:
@@ -966,6 +824,7 @@ def main() -> None:
 
                 has_mask = False if spec.is_ego_primitive else bool(getattr(agent, "has_target_mask", False))
                 subtask_budget = spec.default_budget_ticks if spec.is_ego_primitive else (dec.max_ticks or spec.default_budget_ticks)
+                _, cur_target_hint = bridge.get_directive()
                 detector.reset_subtask(
                     tick=tick,
                     subtask_id=active_subtask_id,
@@ -973,6 +832,8 @@ def main() -> None:
                     initial_inventory=subtask_start_inv,
                     has_target_mask=has_mask,
                     subtask_spec=spec,
+                    target_label=active_target_label,
+                    target_hint=cur_target_hint,
                 )
                 with bridge.lock:
                     bridge.subtask_start_tick = tick
@@ -1031,6 +892,7 @@ def main() -> None:
                     mask_profile=profile,
                     mask_enabled=mask_enabled,
                     agent=agent,
+                    elapsed_ticks=tick - subtask_start_tick,
                 )
                 t_sim1 = time.perf_counter()
             elif scan_explore and active_subtask_id == "explore_for":
@@ -1055,6 +917,7 @@ def main() -> None:
                     mask_enabled=mask_enabled,
                     max_cam_deg=max_cam_deg,
                     agent=agent,
+                    cam_ema_alpha=cam_ema_alpha,
                 )
                 t_sim1 = time.perf_counter()
 
@@ -1107,6 +970,10 @@ def main() -> None:
 
             # Update StateDetector (skip while paused waiting for S2 so hold-still never causes false handoffs)
             if not (waiting_for_handoff_replan and pause_on_replan):
+                if hasattr(env, "hazard_telemetry"):
+                    hp, in_water, air = env.hazard_telemetry()
+                else:
+                    hp, in_water, air = None, False, None
                 sig = detector.update(
                     StepObservation(
                         tick=tick,
@@ -1114,6 +981,10 @@ def main() -> None:
                         inventory_counts=cur_inv_counts,
                         attack_active=attack_active,
                         policy_ctx=policy_ctx,
+                        health=hp,
+                        in_water=in_water,
+                        air=air,
+                        pitch_deg=(cur_pose.pitch if cur_pose is not None else None),
                     )
                 )
             else:
@@ -1131,10 +1002,10 @@ def main() -> None:
                     proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                     policy_summary=detector.format_policy_summary(policy_ctx),
                 )
-                bridge.request_replan(tick, sig.reason, sig.details)
-                # Only pause S1 on active-target handoffs (skip pause on budget_expired, esp. after short ego primitives)
-                if pause_on_replan and sig.reason != "budget_expired":
+                handoff_gen = bridge.request_replan(tick, sig.reason, sig.details)
+                if should_pause_on_trigger(sig.reason, pause_on_replan, soft_replan_no_pause):
                     waiting_for_handoff_replan = True
+                    waiting_gen = handoff_gen
                     replan_wait_start_tick = tick
                 print(
                     f"[detector @ tick {tick}] HANDOFF reason={sig.reason} score={sig.score:.2f} details={sig.details}",
@@ -1241,10 +1112,12 @@ def main() -> None:
         "harness_recipe": {
             "reset_mem_on_goal": bool(getattr(agent, "reset_memory_on_goal", False)),
             "pause_on_replan": pause_on_replan,
+            "soft_replan_no_pause": soft_replan_no_pause,
             "temperature": getattr(agent, "temperature", 1.0),
             "top_p": getattr(agent, "top_p", None),
             "deterministic": bool(getattr(agent, "deterministic", False)),
             "max_cam_deg": max_cam_deg,
+            "cam_ema_alpha": cam_ema_alpha,
             "poll_interval_sec": poll_interval,
             "scan_explore": scan_explore,
             "crafting_memory": crafting_memory,
@@ -1269,6 +1142,7 @@ def main() -> None:
             "total_path_m": round(total_path_m, 2),
         },
         "final_inventory": env.inventory_summary(),
+        "goal_completed": goal_completed,
         "architecture": "3layer" if three_layer else "2layer",
         "s2_stats": (local_s2.stats.summary() if (three_layer and local_s2 is not None) else s2.stats.summary()),
         "s3_stats": (s3.stats.summary() if (three_layer and s3 is not None) else None),

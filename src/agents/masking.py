@@ -94,6 +94,32 @@ def _color_aware_point_mask(
     return mask
 
 
+_CLOSEUP_GROUND_KEYWORDS = (
+    "stone",
+    "cobble",
+    "dirt",
+    "ground",
+    "floor",
+    "sand",
+    "gravel",
+    "ore",
+    "coal",
+    "iron",
+    "dig",
+    "rock",
+    "grass_block",
+)
+
+
+def resolve_sam2_max_area_frac(skill_id: str = "", target_label: str = "") -> float:
+    """Adaptive SAM-2 max area fraction: 0.30 for close-up ground/stone mining vs 0.16 for trees/mobs."""
+    lbl = (target_label or "").strip().lower()
+    sid = (skill_id or "").strip().lower()
+    if sid == "look_down" or any(k in lbl for k in _CLOSEUP_GROUND_KEYWORDS):
+        return 0.30
+    return 0.16
+
+
 def _select_cluster_mask(
     candidates: list[np.ndarray],
     iou_scores: list[float] | None,
@@ -101,7 +127,7 @@ def _select_cluster_mask(
     min_area_frac: float = 0.008,
     max_area_frac: float = 0.16,
     target_area_frac: float = 0.06,
-    clip_radius_px: int = 44,
+    clip_radius_px: int | None = None,
 ) -> np.ndarray:
     """Pick a crisp ~2-3 block cluster mask from SAM-2's 3 granularity candidates.
 
@@ -146,7 +172,8 @@ def _select_cluster_mask(
         chosen, frac = non_empty[0]
         if frac > max_area_frac and center_yx is not None:
             h, w = chosen.shape[:2]
-            clip = _ellipse_mask(h, w, center_yx[0], center_yx[1], clip_radius_px, clip_radius_px)
+            rad = clip_radius_px if clip_radius_px is not None else max(16, int(round(0.20 * min(h, w))))
+            clip = _ellipse_mask(h, w, center_yx[0], center_yx[1], rad, rad)
             clipped = (chosen & clip).astype(np.uint8)
             if clipped.sum() >= 16:
                 return clipped
@@ -192,6 +219,7 @@ class _Sam2Masker:
         frame_rgb: np.ndarray,
         point_yx_px: tuple[int, int] | None,
         bbox_yxyx_px: tuple[int, int, int, int] | None,
+        max_area_frac: float = 0.16,
     ) -> np.ndarray | None:
         import torch
 
@@ -230,20 +258,21 @@ class _Sam2Masker:
         masks_arr = post[0].numpy()
         iou_arr = outputs.iou_scores.float().cpu().numpy().reshape(-1).tolist()
         candidates = [masks_arr[i] for i in range(masks_arr.shape[0])]
-        return _select_cluster_mask(candidates, iou_arr, center_yx=center_yx)
+        return _select_cluster_mask(candidates, iou_arr, center_yx=center_yx, max_area_frac=max_area_frac)
 
 
 def _try_sam2_mask(
     frame_rgb: np.ndarray,
     point_yx_px: tuple[int, int] | None,
     bbox_yxyx_px: tuple[int, int, int, int] | None,
+    max_area_frac: float = 0.16,
 ) -> np.ndarray | None:
     """One-shot SAM-2.1-hiera-tiny mask prediction via HuggingFace transformers."""
     masker = _Sam2Masker.get()
     if masker is None:
         return None
     try:
-        return masker.predict(frame_rgb, point_yx_px, bbox_yxyx_px)
+        return masker.predict(frame_rgb, point_yx_px, bbox_yxyx_px, max_area_frac=max_area_frac)
     except Exception as exc:
         print(f"[masking] SAM-2 inference error, falling back: {exc}", flush=True)
         return None
@@ -255,11 +284,14 @@ def generate_goal_mask(
     target_bbox_yxyx: tuple[float, float, float, float] | None = None,
     out_size: tuple[int, int] = (224, 224),
     use_sam2: bool = False,
+    max_area_frac: float = 0.16,
 ) -> np.ndarray:
     """Generate a ``(out_h, out_w)`` ``uint8`` binary mask in ``{0, 1}``.
 
     Priority:
-    1. Optional SAM-2 (when ``use_sam2=True`` and available).
+    1. Optional SAM-2 (when ``use_sam2=True`` and available), executed on the
+       native aspect-ratio ``frame_rgb`` BEFORE resizing the binary mask to
+       ``out_size`` so trunks/mobs are not horizontally squashed.
     2. Valid normalized ``target_bbox_yxyx`` (``[ymin, xmin, ymax, xmax]`` in 0..1000).
     3. Valid normalized ``target_point_yx`` (``[y, x]`` in 0..1000) with color-aware flood fill.
     4. All-zero mask when neither point nor bbox is supplied.
@@ -267,6 +299,37 @@ def generate_goal_mask(
     out_h, out_w = out_size
     if target_point_yx is None and target_bbox_yxyx is None:
         return np.zeros((out_h, out_w), dtype=np.uint8)
+
+    if use_sam2 and frame_rgb is not None:
+        nat_h, nat_w = frame_rgb.shape[:2]
+        nat_bbox_px: tuple[int, int, int, int] | None = None
+        if target_bbox_yxyx is not None and len(target_bbox_yxyx) == 4:
+            nymin = _norm_to_px(target_bbox_yxyx[0], nat_h)
+            nxmin = _norm_to_px(target_bbox_yxyx[1], nat_w)
+            nymax = _norm_to_px(target_bbox_yxyx[2], nat_h)
+            nxmax = _norm_to_px(target_bbox_yxyx[3], nat_w)
+            if nymax > nymin and nxmax > nxmin:
+                nat_bbox_px = (nymin, nxmin, nymax, nxmax)
+
+        nat_point_px: tuple[int, int] | None = None
+        if target_point_yx is not None and len(target_point_yx) == 2:
+            npy = _norm_to_px(target_point_yx[0], nat_h)
+            npx = _norm_to_px(target_point_yx[1], nat_w)
+            nat_point_px = (npy, npx)
+
+        sam_mask = _try_sam2_mask(frame_rgb, nat_point_px, nat_bbox_px, max_area_frac=max_area_frac)
+        if sam_mask is not None:
+            resized = resize_mask(sam_mask, out_size)
+            # Enforce >= 1.0% minimum area floor so tiny SAM-2 fragments don't vanish after 14x14 ViT patching
+            if float(resized.mean()) >= 0.01:
+                return resized
+            if target_point_yx is not None and len(target_point_yx) == 2:
+                rsz_frame_fb = resize_rgb(frame_rgb, out_size)
+                return _color_aware_point_mask(
+                    rsz_frame_fb,
+                    _norm_to_px(target_point_yx[0], out_h),
+                    _norm_to_px(target_point_yx[1], out_w),
+                )
 
     rsz_frame = resize_rgb(frame_rgb, out_size) if frame_rgb is not None else None
 
@@ -284,16 +347,6 @@ def generate_goal_mask(
         py = _norm_to_px(target_point_yx[0], out_h)
         px = _norm_to_px(target_point_yx[1], out_w)
         point_px = (py, px)
-
-    if use_sam2 and rsz_frame is not None:
-        sam_mask = _try_sam2_mask(rsz_frame, point_px, bbox_px)
-        if sam_mask is not None:
-            resized = resize_mask(sam_mask, out_size)
-            # Enforce >= 1.0% minimum area floor so tiny SAM-2 fragments don't vanish after 14x14 ViT patching
-            if float(resized.mean()) >= 0.01:
-                return resized
-            if point_px is not None:
-                return _color_aware_point_mask(rsz_frame, point_px[0], point_px[1])
 
     mask = np.zeros((out_h, out_w), dtype=np.uint8)
     if bbox_px is not None:

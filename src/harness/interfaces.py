@@ -109,6 +109,7 @@ class EnvAdapter(Protocol):
         mask_enabled: bool = True,
         max_cam_deg: float = 0.0,
         agent: Any | None = None,
+        cam_ema_alpha: float = 0.0,
     ) -> EnvStepResult:
         """Convert, clip, mask, and execute one System 1 policy action."""
         ...
@@ -123,6 +124,7 @@ class EnvAdapter(Protocol):
         mask_profile: str = "navigation",
         mask_enabled: bool = True,
         agent: Any | None = None,
+        elapsed_ticks: int = 0,
     ) -> EnvStepResult:
         """Execute one tick of an ego-centric reposition/home primitive."""
         ...

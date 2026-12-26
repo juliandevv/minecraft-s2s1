@@ -128,3 +128,56 @@ def reproject_norm_point(
     if proj is None:
         return None
     return (int(round(proj[0])), int(round(proj[1])))
+
+
+def maybe_reproject_target(
+    dec_frame: np.ndarray,
+    live_frame: np.ndarray,
+    eff_pt: tuple[float, float] | None,
+    eff_box: tuple[float, float, float, float] | None,
+    dec_pose: CameraPose | None,
+    cur_pose: CameraPose | None,
+    *,
+    width: int = 640,
+    height: int = 360,
+    range_m: float = 4.0,
+    max_disp_m: float = 3.5,
+    max_yaw_deg: float = 45.0,
+) -> tuple[np.ndarray, tuple[float, float] | None, tuple[float, float, float, float] | None, bool, str]:
+    """Guarded 3D re-projection of an async S2 target onto ``live_frame``.
+
+    - If ``dec_pose == cur_pose`` (stationary/paused), skips re-projection AND
+      preserves ``eff_box`` and ``dec_frame``.
+    - If displacement exceeds ``max_disp_m`` or yaw delta exceeds ``max_yaw_deg``,
+      skips re-projection as parallax-unsafe (preserving ``eff_box``).
+    - Otherwise re-projects ``eff_pt`` onto ``live_frame`` (clearing ``eff_box``
+      so SAM-2 segments crisply from the re-projected point).
+    """
+    if eff_pt is None or dec_pose is None or cur_pose is None:
+        return dec_frame, eff_pt, eff_box, False, "no_pose"
+
+    disp = math.sqrt(
+        (cur_pose.x - dec_pose.x) ** 2
+        + (cur_pose.y - dec_pose.y) ** 2
+        + (cur_pose.z - dec_pose.z) ** 2
+    )
+    dyaw = abs(((cur_pose.yaw - dec_pose.yaw + 180.0) % 360.0) - 180.0)
+    dpitch = abs(cur_pose.pitch - dec_pose.pitch)
+
+    if disp < 1e-4 and dyaw < 1e-3 and dpitch < 1e-3:
+        return dec_frame, eff_pt, eff_box, False, "stationary"
+
+    if disp > max_disp_m or dyaw > max_yaw_deg:
+        return dec_frame, eff_pt, eff_box, False, "parallax_unsafe"
+
+    new_pt = reproject_norm_point(
+        eff_pt,
+        src_pose=dec_pose,
+        dst_pose=cur_pose,
+        range_m=range_m,
+        width=width,
+        height=height,
+    )
+    if new_pt is not None:
+        return live_frame, new_pt, None, True, "hit"
+    return dec_frame, eff_pt, eff_box, False, "miss"

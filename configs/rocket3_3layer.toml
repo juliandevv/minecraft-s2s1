@@ -16,8 +16,10 @@ dtype = "bf16"
 deterministic = false
 reset_memory_on_goal = true
 pause_on_replan = true         # ~0.5s pause for local Qwen3-VL-4B (~3x shorter than cloud Gemini!)
+soft_replan_no_pause = true    # RTC-inspired continuous execution: only pause on hard triggers (init/vis_lost/stall/s3/hazard)
 temperature = 1.0
 max_cam_deg = 12.0
+cam_ema_alpha = 0.35           # Lightweight camera slew EMA smoothing (0.0 = disabled)
 scan_explore = false
 ego_primitives = true
 reproject_3d = true
@@ -45,7 +47,7 @@ model = "Qwen3VL-4B-Instruct-Q4_K_M"
 poll_interval_sec = 10.0       # Event-driven tactical cadence; StateDetector wakes S2 immediately (~500ms)
 frame_max_dim = 512
 jpeg_quality = 80
-max_tokens = 80
+max_tokens = 144
 timeout_sec = 10.0
 
 [detector]
@@ -53,8 +55,10 @@ vis_low_threshold = 0.15
 vis_low_ticks = 50
 vis_drop_delta = 0.45
 vis_drop_sustain_ticks = 12
-val_drop_delta = 0.75
+val_drop_delta = 0.45
 val_drop_sustain_ticks = 30
+stall_window_ticks = 40
+stall_min_disp_m = 0.35
 cooldown_ticks = 40
 min_ticks_before_failure = 40
 min_inv_gain_for_handoff = 3

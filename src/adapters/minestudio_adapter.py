@@ -51,6 +51,7 @@ def execute_ego_primitive_action(
     sim: Any,
     subtask_id: str,
     cur_pose: CameraPose | None,
+    elapsed_ticks: int = 0,
 ) -> dict[str, Any]:
     """Generate one tick of an ego-centric reposition/escape ('home') primitive."""
     env_action = sim.env.action_space.no_op()
@@ -62,7 +63,14 @@ def execute_ego_primitive_action(
 
     if subtask_id == "back_up":
         env_action["back"] = 1
+        # Briefly hop if still backing up after 0.5s to escape ledges/holes/corners
+        if elapsed_ticks >= 10 and ((elapsed_ticks - 10) % 8) < 4:
+            env_action["jump"] = 1
         env_action["camera"] = np.array([_pitch_step(0.0, 5.0), 0.0], dtype=np.float32)
+    elif subtask_id == "jump_forward":
+        env_action["forward"] = 1
+        env_action["jump"] = 1
+        env_action["camera"] = np.array([_pitch_step(-10.0, 5.0), 0.0], dtype=np.float32)
     elif subtask_id == "turn_left":
         env_action["camera"] = np.array([_pitch_step(0.0, 5.0), -4.5], dtype=np.float32)
     elif subtask_id == "turn_right":
@@ -143,6 +151,7 @@ class MineStudioAdapter:
 
         self._obs: dict[str, Any] = {}
         self._info: dict[str, Any] = {}
+        self._prev_cam_delta = np.zeros(2, dtype=np.float32)
 
     def _frame_from_state(self) -> np.ndarray:
         raw = self._info.get("pov")
@@ -152,6 +161,7 @@ class MineStudioAdapter:
 
     def reset(self) -> EnvStepResult:
         self.masked_counts = {"use": 0, "hotbar": 0, "inventory": 0, "drop": 0}
+        self._prev_cam_delta = np.zeros(2, dtype=np.float32)
         self._obs, self._info = self.sim.reset()
         return EnvStepResult(obs=self._obs, frame_rgb=self._frame_from_state())
 
@@ -187,14 +197,23 @@ class MineStudioAdapter:
         mask_enabled: bool = True,
         max_cam_deg: float = 0.0,
         agent: Any | None = None,
+        cam_ema_alpha: float = 0.0,
     ) -> EnvStepResult:
         env_action = self.sim.agent_action_to_env_action(agent_action)
-        if max_cam_deg > 0.0 and "camera" in env_action:
+        if "camera" in env_action:
             cam = np.asarray(env_action["camera"], dtype=np.float32)
-            env_action["camera"] = np.clip(cam, -max_cam_deg, max_cam_deg)
+            if 0.0 < cam_ema_alpha < 1.0 and cam.size >= 2:
+                cam = (1.0 - float(cam_ema_alpha)) * cam + float(cam_ema_alpha) * self._prev_cam_delta
+                self._prev_cam_delta = cam[:2].copy()
+            else:
+                self._prev_cam_delta = cam[:2].copy() if cam.size >= 2 else np.zeros(2, dtype=np.float32)
+            if max_cam_deg > 0.0:
+                cam = np.clip(cam, -max_cam_deg, max_cam_deg)
+            env_action["camera"] = cam
         return self._execute_env_action(env_action, mask_profile, mask_enabled, agent)
 
     def step_noop(self, agent: Any | None = None) -> EnvStepResult:
+        self._prev_cam_delta[:] = 0.0
         env_action = self.sim.env.action_space.no_op()
         return self._execute_env_action(env_action, "navigation", False, agent)
 
@@ -204,8 +223,12 @@ class MineStudioAdapter:
         mask_profile: str = "navigation",
         mask_enabled: bool = True,
         agent: Any | None = None,
+        elapsed_ticks: int = 0,
     ) -> EnvStepResult:
-        env_action = execute_ego_primitive_action(self.sim, subtask_id, self.camera_pose())
+        self._prev_cam_delta[:] = 0.0
+        env_action = execute_ego_primitive_action(
+            self.sim, subtask_id, self.camera_pose(), elapsed_ticks=elapsed_ticks
+        )
         return self._execute_env_action(env_action, mask_profile, mask_enabled, agent)
 
     def step_scan_explore(
@@ -240,6 +263,38 @@ class MineStudioAdapter:
 
     def position_xyz(self) -> tuple[float, float, float] | None:
         return extract_player_pos(self._info)
+
+    def hazard_telemetry(self) -> tuple[float | None, bool, float | None]:
+        """Fail-safe extraction of ``(health, in_water, air)`` from MineStudio info."""
+        health: float | None = None
+        in_water = False
+        air: float | None = None
+        life_stats = self._info.get("life_stats")
+        if isinstance(life_stats, dict):
+            raw_hp = life_stats.get("life", life_stats.get("health"))
+            if raw_hp is not None:
+                try:
+                    health = float(np.asarray(raw_hp).reshape(-1)[0])
+                except (TypeError, ValueError, IndexError):
+                    health = None
+            raw_air = life_stats.get("air", life_stats.get("oxygen"))
+            if raw_air is not None:
+                try:
+                    air = float(np.asarray(raw_air).reshape(-1)[0])
+                except (TypeError, ValueError, IndexError):
+                    air = None
+            if life_stats.get("is_in_water") or life_stats.get("in_water"):
+                in_water = True
+        else:
+            raw_hp = self._info.get("life", self._info.get("health"))
+            if raw_hp is not None:
+                try:
+                    health = float(np.asarray(raw_hp).reshape(-1)[0])
+                except (TypeError, ValueError, IndexError):
+                    health = None
+            if self._info.get("is_in_water") or self._info.get("in_water"):
+                in_water = True
+        return health, in_water, air
 
     def inventory_counts(self) -> dict[str, int]:
         return dict(_mc_inventory_counts(self._info))

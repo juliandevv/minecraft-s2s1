@@ -13,7 +13,7 @@ import urllib3.util.connection as urllib3_cn
 from harness.interfaces import GoalSpec, PolicyContext
 from harness.subtasks import resolve_interaction_id
 
-from .masking import generate_goal_mask, resize_mask, resize_rgb
+from .masking import generate_goal_mask, resize_mask, resize_rgb, resolve_sam2_max_area_frac
 from .rocket3_policy import BINARY_ACTION_KEYS, RocketPolicy, load_rocket3_policy
 
 
@@ -157,12 +157,17 @@ class Rocket3Agent:
             if goal.goal_mask is not None:
                 goal_mask_np = resize_mask(goal.goal_mask, (h, w))
             else:
+                # Pass native aspect-ratio goal_image to generate_goal_mask so SAM-2 runs before 224x224 resize
+                mask_src_img = goal.goal_image if goal.goal_image is not None else goal_img_np
+                target_label = str((goal.metadata or {}).get("target_label", ""))
+                max_area = resolve_sam2_max_area_frac(goal.skill_id, target_label)
                 goal_mask_np = generate_goal_mask(
-                    goal_img_np,
+                    mask_src_img,
                     target_point_yx=goal.target_point_yx,
                     target_bbox_yxyx=goal.target_bbox_yxyx,
                     out_size=(h, w),
                     use_sam2=self.use_sam2,
+                    max_area_frac=max_area,
                 )
 
             self._goal_image_t = (

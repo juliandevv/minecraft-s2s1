@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import time
 import urllib.request
 from dataclasses import asdict, dataclass, field
@@ -129,6 +130,56 @@ def build_tactical_json_schema(allowed_subtasks: list[str]) -> dict[str, Any]:
     }
 
 
+def _parse_or_salvage_json(
+    content: str,
+    allowed_subtasks: set[str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Parse JSON response, or salvage partial fields if output was truncated at ``max_tokens``.
+
+    Returns ``(parsed_dict_or_none, was_salvaged)``.
+    """
+    text = (content or "").strip()
+    if not text:
+        return None, False
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj, False
+    except json.JSONDecodeError:
+        pass
+
+    # Salvage already-emitted fields from truncated JSON
+    m_sub = re.search(r'"subtask_id"\s*:\s*"([^"]+)"', text)
+    if not m_sub:
+        return None, False
+    subtask_id = m_sub.group(1).strip()
+    if allowed_subtasks and subtask_id not in allowed_subtasks:
+        return None, False
+
+    m_thought = re.search(r'"thought"\s*:\s*"([^"]*)', text)
+    m_prev = re.search(r'"prev_outcome"\s*:\s*"([^"]+)"', text)
+    m_label = re.search(r'"target_label"\s*:\s*"([^"]*)', text)
+    m_pt = re.search(r'"point_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]', text)
+    m_s3 = re.search(r'"needs_s3"\s*:\s*(true|false)', text, flags=re.IGNORECASE)
+
+    point_2d: list[int] | None = None
+    if m_pt:
+        try:
+            point_2d = [int(round(float(m_pt.group(1)))), int(round(float(m_pt.group(2))))]
+        except ValueError:
+            point_2d = None
+
+    salvaged: dict[str, Any] = {
+        "thought": (m_thought.group(1).strip() if m_thought else "salvaged truncated reply"),
+        "prev_outcome": (m_prev.group(1).strip() if m_prev else "none"),
+        "subtask_id": subtask_id,
+        "target_label": (m_label.group(1).strip() if m_label else ""),
+        "point_2d": point_2d,
+        "needs_s3": bool(m_s3 and m_s3.group(1).lower() == "true"),
+    }
+    return salvaged, True
+
+
 class LocalTacticalS2:
     """Fast local tactical S2 (~500 ms) using ``Qwen3-VL-4B-Instruct`` via ``llama-server``."""
 
@@ -139,7 +190,7 @@ class LocalTacticalS2:
         subtask_catalog: dict[str, Any] | None = None,
         frame_max_dim: int = 512,
         jpeg_quality: int = 80,
-        max_tokens: int = 96,
+        max_tokens: int = 144,
         timeout_sec: float = 10.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -276,7 +327,9 @@ class LocalTacticalS2:
             self.stats.output_tokens += out_tok
 
             content = raw_resp["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
+            parsed, salvaged = _parse_or_salvage_json(content, set(self.subtask_catalog.keys()))
+            if parsed is None:
+                raise json.JSONDecodeError("Unable to parse or salvage local S2 JSON", content or "", 0)
 
             subtask_id = str(parsed.get("subtask_id", "explore_for"))
             if subtask_id not in self.subtask_catalog:
@@ -315,6 +368,7 @@ class LocalTacticalS2:
                 "jpeg_bytes": len(jpeg_bytes),
                 "needs_s3": bool(parsed.get("needs_s3", False)),
                 "raw_point_xy": parsed.get("point_2d"),
+                "salvaged": salvaged,
             }
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1e3

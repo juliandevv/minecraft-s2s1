@@ -216,7 +216,39 @@ SUBTASK_CATALOG: dict[str, SubtaskSpec] = {
         is_ego_primitive=True,
         fallback_text_prompt="dig down",
     ),
+    "jump_forward": SubtaskSpec(
+        subtask_id="jump_forward",
+        description="Jump forward ~0.8s while pitching slightly up to climb ledges, escape 1-block holes, or clear obstacles.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="navigation",
+        default_budget_ticks=16,
+        progress_signals=("pose_displacement",),
+        failure_signatures=("budget_expired",),
+        completion_criterion="cleared_obstacle",
+        requires_target_mask=False,
+        is_ego_primitive=True,
+        fallback_text_prompt="climb up",
+    ),
 }
+
+# ROCKET-3 empirically emits USE%=0% on interact_target / place_block; exclude from S2 catalogs unless opt-in.
+DEAD_USE_SUBTASKS: frozenset[str] = frozenset({"interact_target", "place_block"})
+
+
+def build_active_catalog(
+    ego_primitives: bool = True,
+    include_use_subtasks: bool = False,
+) -> dict[str, SubtaskSpec]:
+    """Filter ``SUBTASK_CATALOG`` for S2/local-S2 based on enabled capabilities."""
+    out: dict[str, SubtaskSpec] = {}
+    for k, spec in SUBTASK_CATALOG.items():
+        if not ego_primitives and spec.is_ego_primitive:
+            continue
+        if not include_use_subtasks and k in DEAD_USE_SUBTASKS:
+            continue
+        out[k] = spec
+    return out
 
 
 def get_subtask(subtask_id: str) -> SubtaskSpec:

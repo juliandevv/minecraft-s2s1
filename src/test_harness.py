@@ -17,10 +17,25 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from adapters.minestudio_adapter import MineStudioAdapter  # noqa: E402
-from agents.masking import generate_goal_mask, resize_mask, resize_rgb  # noqa: E402
-from local_s2 import LocalTacticalS2, build_tactical_json_schema, parse_qwen_point_xy_to_yx  # noqa: E402
+from agents.masking import (  # noqa: E402
+    generate_goal_mask,
+    resize_mask,
+    resize_rgb,
+    resolve_sam2_max_area_frac,
+)
+from local_s2 import (  # noqa: E402
+    LocalTacticalS2,
+    _parse_or_salvage_json,
+    build_tactical_json_schema,
+    parse_qwen_point_xy_to_yx,
+)
+from harness.bridge import (  # noqa: E402
+    HarnessBridge,
+    should_pause_on_trigger,
+    should_wake_s2_on_s3,
+)
 from harness.detector import DetectorConfig, StateDetector, StepObservation  # noqa: E402
-from harness.geometry import CameraPose, reproject_norm_point  # noqa: E402
+from harness.geometry import CameraPose, maybe_reproject_target, reproject_norm_point  # noqa: E402
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, HandoffSignal, PolicyContext  # noqa: E402
 from harness.memory import (  # noqa: E402
     LandmarkSnapshot,
@@ -32,6 +47,7 @@ from harness.memory import (  # noqa: E402
 from harness.subtasks import (  # noqa: E402
     INTERACTION_TYPE_TO_ID,
     SUBTASK_CATALOG,
+    build_active_catalog,
     get_subtask,
     resolve_interaction_id,
 )
@@ -472,6 +488,283 @@ class TestLocalTacticalS2(unittest.TestCase):
         self.assertEqual(meta["raw_point_xy"], [130, 380])
         self.assertFalse(meta["needs_s3"])
         self.assertEqual(s2.stats.calls_ok, 1)
+
+    def test_truncated_json_salvage(self) -> None:
+        truncated = (
+            '{"thought": "Oak trunk right ahead", "prev_outcome": "in_progress", '
+            '"subtask_id": "acquire_resource", "target_label": "oak_log", '
+            '"point_2d": [420, 510], "needs_s3": fal'
+        )
+        parsed, salvaged = _parse_or_salvage_json(truncated, set(SUBTASK_CATALOG.keys()))
+        self.assertTrue(salvaged)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["subtask_id"], "acquire_resource")
+        self.assertEqual(parsed["point_2d"], [420, 510])
+        self.assertEqual(parsed["target_label"], "oak_log")
+
+
+class TestWave1Upgrades(unittest.TestCase):
+    def test_bridge_generation_id_guard_and_escalate(self) -> None:
+        mem = StructuredMemory()
+        bridge = HarnessBridge(memory=mem)
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        bridge.update_snapshot(0, frame, "empty")
+
+        # Periodic poll reads gen=0
+        snap0 = bridge.read_for_local_s2()
+        gen0 = snap0[-1]
+        self.assertEqual(gen0, 0)
+
+        # Hard handoff increments gen to 1
+        waiting_gen = bridge.request_replan(10, "visibility_lost")
+        self.assertEqual(waiting_gen, 1)
+
+        # Stale poll posts decision with gen=0 -> must NOT clear waiting_for_handoff_replan
+        dummy_dec = LocalTacticalS2(subtask_catalog=SUBTASK_CATALOG)
+        from local_s2 import LocalS2Decision
+        stale_dec = LocalS2Decision(observation="stale", subtask_id="explore_for")
+        bridge.post_decision(5, stale_dec, frame, None, {}, "poll", gen=gen0)
+        item = bridge.consume_decision()
+        self.assertIsNotNone(item)
+        self.assertLess(item[3], waiting_gen)
+
+        # Real handoff worker reads gen=1 and posts decision with gen=1 -> clears wait
+        snap1 = bridge.read_for_local_s2()
+        self.assertEqual(snap1[-1], 1)
+        fresh_dec = LocalS2Decision(observation="fresh", subtask_id="acquire_resource")
+        bridge.post_decision(10, fresh_dec, frame, None, {}, "visibility_lost", gen=snap1[-1])
+        item2 = bridge.consume_decision()
+        self.assertIsNotNone(item2)
+        self.assertGreaterEqual(item2[3], waiting_gen)
+
+        # Thread-safe S3 escalation debounce
+        self.assertTrue(bridge.try_escalate_s3(100, cooldown_ticks=200))
+        self.assertFalse(bridge.try_escalate_s3(250, cooldown_ticks=200))
+        self.assertTrue(bridge.try_escalate_s3(300, cooldown_ticks=200))
+
+    def test_initial_s3_wake_and_rtc_pause_policy(self) -> None:
+        # First non-empty target_hint must wake S2 even when prev_hint is empty
+        self.assertTrue(
+            should_wake_s2_on_s3("Gather wood", "", "Chop oak logs", "oak_log", any_tool_ok=False)
+        )
+        # Same target_hint with reworded directive must NOT wake S2 (prevents ping-pong)
+        self.assertFalse(
+            should_wake_s2_on_s3("Chop oak logs", "oak_log", "Keep chopping oak trees", "oak_log", any_tool_ok=False)
+        )
+        # Target class change MUST wake S2
+        self.assertTrue(
+            should_wake_s2_on_s3("Chop oak logs", "oak_log", "Mine cobblestone", "stone", any_tool_ok=False)
+        )
+        # Tool success MUST wake S2
+        self.assertTrue(
+            should_wake_s2_on_s3("Chop oak logs", "oak_log", "Chop oak logs", "oak_log", any_tool_ok=True)
+        )
+
+        # RTC-inspired soft_replan_no_pause=True pauses only on hard triggers
+        for hard in ("init", "visibility_lost", "pose_stall", "s3_directive_update", "hazard"):
+            self.assertTrue(should_pause_on_trigger(hard, pause_on_replan=True, soft_replan_no_pause=True))
+        for soft in ("poll", "budget_expired", "visibility_drop", "value_drop", "inventory_gain"):
+            self.assertFalse(should_pause_on_trigger(soft, pause_on_replan=True, soft_replan_no_pause=True))
+
+    def test_budget_clamp_allows_short_ego_primitives(self) -> None:
+        det = StateDetector()
+        det.reset_subtask(tick=0, subtask_id="level_pitch", budget_ticks=14)
+        self.assertEqual(det.budget_ticks, 14)
+        self.assertFalse(det.update(StepObservation(tick=13)).should_handoff)
+        sig = det.update(StepObservation(tick=14))
+        self.assertTrue(sig.should_handoff)
+        self.assertEqual(sig.reason, "budget_expired")
+        # Minimum clamp is 6 ticks
+        det.reset_subtask(tick=20, subtask_id="level_pitch", budget_ticks=2)
+        self.assertEqual(det.budget_ticks, 6)
+
+    def test_pose_stall_detection_and_suppression(self) -> None:
+        cfg = DetectorConfig(
+            stall_window_ticks=40,
+            stall_min_disp_m=0.35,
+            min_ticks_before_failure=40,
+            cooldown_ticks=20,
+        )
+        det = StateDetector(cfg)
+        det.reset_subtask(tick=0, subtask_id="approach_target", budget_ticks=200, has_target_mask=True)
+        triggered = None
+        for t in range(60):
+            sig = det.update(
+                StepObservation(
+                    tick=t,
+                    position_xyz=(1.0, 64.0, 1.0),
+                    policy_ctx=PolicyContext(value=0.3, visibility=0.8),
+                )
+            )
+            if sig.should_handoff:
+                triggered = sig
+                break
+        self.assertIsNotNone(triggered)
+        self.assertEqual(triggered.reason, "pose_stall")
+
+        # Suppressed if inventory gained recently
+        det2 = StateDetector(cfg)
+        det2.reset_subtask(
+            tick=0,
+            subtask_id="acquire_resource",
+            budget_ticks=200,
+            initial_inventory={"oak_log": 0},
+            target_label="oak_log",
+        )
+        for t in range(50):
+            inv = {"oak_log": 1} if t >= 30 else {"oak_log": 0}
+            sig = det2.update(StepObservation(tick=t, position_xyz=(0.0, 64.0, 0.0), inventory_counts=inv))
+            self.assertNotEqual(sig.reason, "pose_stall")
+
+    def test_target_aware_inventory_gain(self) -> None:
+        det = StateDetector(DetectorConfig(min_inv_gain_for_handoff=3))
+        det.reset_subtask(
+            tick=0,
+            subtask_id="acquire_resource",
+            budget_ticks=250,
+            initial_inventory={},
+            target_label="oak_tree",
+        )
+        # Junk gains must be ignored when chopping logs
+        self.assertFalse(
+            det.update(StepObservation(tick=10, inventory_counts={"wheat_seeds": 2, "oak_sapling": 1, "stick": 2})).should_handoff
+        )
+        # 1 log is below threshold=2
+        self.assertFalse(
+            det.update(StepObservation(tick=20, inventory_counts={"wheat_seeds": 2, "oak_log": 1})).should_handoff
+        )
+        # 2 logs triggers inventory_gain
+        sig = det.update(StepObservation(tick=30, inventory_counts={"wheat_seeds": 2, "oak_log": 2}))
+        self.assertTrue(sig.should_handoff)
+        self.assertEqual(sig.reason, "inventory_gain")
+        self.assertEqual(sig.details["gains"], {"oak_log": 2})
+
+        # Stone mining ignores dirt/gravel, triggers on >=2 cobblestone
+        det.reset_subtask(tick=40, subtask_id="acquire_resource", budget_ticks=250, initial_inventory={}, target_label="stone")
+        self.assertFalse(det.update(StepObservation(tick=50, inventory_counts={"dirt": 4, "gravel": 2})).should_handoff)
+        sig_stone = det.update(StepObservation(tick=60, inventory_counts={"dirt": 4, "cobblestone": 2}))
+        self.assertTrue(sig_stone.should_handoff)
+        self.assertEqual(sig_stone.reason, "inventory_gain")
+
+    def test_hazard_trigger(self) -> None:
+        det = StateDetector(DetectorConfig(hazard_health_drop=1.0, hazard_water_ticks=5))
+        det.reset_subtask(tick=0, subtask_id="explore_for", budget_ticks=200)
+        self.assertFalse(det.update(StepObservation(tick=1, health=20.0)).should_handoff)
+        sig = det.update(StepObservation(tick=2, health=18.0))
+        self.assertTrue(sig.should_handoff)
+        self.assertEqual(sig.reason, "hazard")
+
+    def test_native_aspect_sam2_and_adaptive_max_area(self) -> None:
+        from unittest import mock
+
+        self.assertAlmostEqual(resolve_sam2_max_area_frac("acquire_resource", "cobblestone"), 0.30)
+        self.assertAlmostEqual(resolve_sam2_max_area_frac("acquire_resource", "oak_tree"), 0.16)
+
+        captured: dict = {}
+
+        def _fake_sam2(frame_rgb, point_yx_px, bbox_yxyx_px, max_area_frac=0.16):
+            captured["shape"] = frame_rgb.shape
+            captured["pt"] = point_yx_px
+            captured["max_area_frac"] = max_area_frac
+            m = np.zeros(frame_rgb.shape[:2], dtype=np.uint8)
+            m[120:240, 260:380] = 1
+            return m
+
+        native_frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        with mock.patch("agents.masking._try_sam2_mask", side_effect=_fake_sam2):
+            mask = generate_goal_mask(
+                native_frame,
+                target_point_yx=(500, 500),
+                out_size=(224, 224),
+                use_sam2=True,
+                max_area_frac=0.30,
+            )
+        # SAM-2 MUST see native 360x640 before resize to 224x224
+        self.assertEqual(captured["shape"], (360, 640, 3))
+        self.assertEqual(captured["pt"], (180, 320))
+        self.assertAlmostEqual(captured["max_area_frac"], 0.30)
+        self.assertEqual(mask.shape, (224, 224))
+        self.assertEqual(mask[112, 112], 1)
+
+    def test_stationary_reproject_preserves_box_and_parallax_guard(self) -> None:
+        dec_f = np.zeros((360, 640, 3), dtype=np.uint8)
+        live_f = np.ones((360, 640, 3), dtype=np.uint8)
+        pose0 = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+        box = (200, 300, 600, 700)
+
+        # Stationary (dec_pose == cur_pose): skip re-projection AND preserve eff_box
+        out_f, out_pt, out_box, used, status = maybe_reproject_target(
+            dec_f, live_f, (400, 500), box, pose0, pose0
+        )
+        self.assertFalse(used)
+        self.assertEqual(status, "stationary")
+        self.assertEqual(out_box, box)
+        self.assertIs(out_f, dec_f)
+
+        # Large displacement (>3.5m) -> parallax_unsafe, preserves eff_box
+        far_pose = CameraPose(x=4.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+        _, _, out_box2, used2, status2 = maybe_reproject_target(
+            dec_f, live_f, (400, 500), box, pose0, far_pose
+        )
+        self.assertFalse(used2)
+        self.assertEqual(status2, "parallax_unsafe")
+        self.assertEqual(out_box2, box)
+
+        # Large yaw (>45 deg) -> parallax_unsafe
+        turn_pose = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=60.0)
+        _, _, _, used3, status3 = maybe_reproject_target(
+            dec_f, live_f, (400, 500), box, pose0, turn_pose
+        )
+        self.assertFalse(used3)
+        self.assertEqual(status3, "parallax_unsafe")
+
+        # Small yaw (10 deg) -> re-projection hits on live_frame
+        small_pose = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=10.0)
+        out_f4, out_pt4, out_box4, used4, status4 = maybe_reproject_target(
+            dec_f, live_f, (500, 500), box, pose0, small_pose
+        )
+        self.assertTrue(used4)
+        self.assertEqual(status4, "hit")
+        self.assertIs(out_f4, live_f)
+        self.assertIsNone(out_box4)
+        self.assertIsNotNone(out_pt4)
+
+    def test_jump_forward_primitive_and_catalog_filtering_and_cam_ema(self) -> None:
+        # Dead use-only subtasks excluded by default, opt-in when include_use_subtasks=True
+        cat = build_active_catalog(ego_primitives=True, include_use_subtasks=False)
+        self.assertIn("jump_forward", cat)
+        self.assertNotIn("interact_target", cat)
+        self.assertNotIn("place_block", cat)
+        cat_with_use = build_active_catalog(ego_primitives=True, include_use_subtasks=True)
+        self.assertIn("interact_target", cat_with_use)
+
+        sim = _FakeSim()
+        adapter = MineStudioAdapter(sim=sim)
+        adapter.reset()
+        adapter.step_ego_primitive("jump_forward")
+        self.assertEqual(sim.env.last_action["forward"], 1)
+        self.assertEqual(sim.env.last_action["jump"], 1)
+
+        # back_up hops when elapsed_ticks >= 10
+        adapter.step_ego_primitive("back_up", elapsed_ticks=2)
+        self.assertEqual(sim.env.last_action.get("jump", 0), 0)
+        adapter.step_ego_primitive("back_up", elapsed_ticks=12)
+        self.assertEqual(sim.env.last_action["back"], 1)
+        self.assertEqual(sim.env.last_action["jump"], 1)
+
+        # Camera EMA smoothing blends current and previous camera deltas
+        res1 = adapter.step_agent_action(
+            {"camera": np.array([10.0, 0.0], dtype=np.float32)},
+            mask_profile="navigation",
+            cam_ema_alpha=0.5,
+        )
+        self.assertAlmostEqual(res1.camera_delta_deg[0], 5.0, places=3)
+        res2 = adapter.step_agent_action(
+            {"camera": np.array([10.0, 0.0], dtype=np.float32)},
+            mask_profile="navigation",
+            cam_ema_alpha=0.5,
+        )
+        self.assertAlmostEqual(res2.camera_delta_deg[0], 7.5, places=3)
 
 
 if __name__ == "__main__":
