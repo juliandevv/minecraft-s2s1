@@ -14,6 +14,7 @@ import numpy as np
 from harness.geometry import CameraPose
 from harness.interfaces import EnvStepResult
 from tools import (
+    _run_cmd,
     execute_fallback_command,
     inventory_counts as _mc_inventory_counts,
     list_craftable_commands,
@@ -248,6 +249,11 @@ class MineStudioAdapter:
     def execute_tool(self, command: str) -> tuple[bool, str]:
         ok, msg, self._obs, self._info = execute_fallback_command(self.sim, command, self._obs, self._info)
         return ok, msg
+
+    def execute_cmd(self, cmd: str, settle_ticks: int = 3) -> EnvStepResult:
+        """Execute a raw Minecraft slash command (e.g. ``--init-cmd`` setup) and settle."""
+        self._obs, self._info = _run_cmd(self.sim, cmd, settle_ticks=settle_ticks)
+        return EnvStepResult(obs=self._obs, frame_rgb=self._frame_from_state())
 
     def list_available_tools(self) -> list[str]:
         return list_craftable_commands(self._info)

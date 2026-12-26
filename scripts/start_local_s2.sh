@@ -12,7 +12,10 @@ exec "$LLAMA_SERVER" \
   --mmproj "$MMPROJ_GGUF" \
   -ngl 99 \
   -fa on \
-  -c 4096 \
+  -c 2048 \
+  -t 4 \
+  --threads-batch 4 \
+  -np 1 \
   --host 127.0.0.1 \
   --port "$PORT" \
   --no-webui

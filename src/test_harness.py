@@ -327,6 +327,7 @@ class _FakeEnv:
     def __init__(self) -> None:
         self.action_space = _FakeActionSpace()
         self.last_action: dict | None = None
+        self.cmds_executed: list[str] = []
 
     def step(self, action: dict):
         self.last_action = dict(action)
@@ -338,11 +339,22 @@ class _FakeEnv:
         }
         return {"image": frame}, 0.0, False, info
 
+    def execute_cmd(self, cmd: str):
+        self.cmds_executed.append(cmd)
+        frame = np.zeros((224, 224, 3), dtype=np.uint8)
+        info = {
+            "pov": frame,
+            "player_pos": {"x": 0.0, "y": 64.0, "z": 0.0, "pitch": 0.0, "yaw": 0.0},
+            "inventory": {0: {"type": "wooden_sword", "quantity": 1}},
+        }
+        return {"image": frame}, 0.0, False, info
+
 
 class _FakeSim:
     def __init__(self) -> None:
         self.env = _FakeEnv()
         self.closed = False
+        self.settle_steps = 0
 
     def reset(self):
         frame = np.zeros((224, 224, 3), dtype=np.uint8)
@@ -352,6 +364,14 @@ class _FakeSim:
             "inventory": {},
         }
         return {"image": frame}, info
+
+    def noop_action(self) -> dict:
+        return self.env.action_space.no_op()
+
+    def step(self, action: dict):
+        self.settle_steps += 1
+        raw_obs, r, done, raw_info = self.env.step(action)
+        return raw_obs, r, done, False, raw_info
 
     def _wrap_obs_info(self, raw_obs, raw_info):
         return raw_obs, raw_info
@@ -442,28 +462,27 @@ class TestLocalTacticalS2(unittest.TestCase):
         self.assertIsNone(parse_qwen_point_xy_to_yx([100]))
 
     def test_tactical_schema_and_mocked_decide(self) -> None:
-        import io
         import json
         from unittest import mock
 
         schema = build_tactical_json_schema(list(SUBTASK_CATALOG.keys()))
-        self.assertIn("acquire_resource", schema["properties"]["subtask_id"]["enum"])
-        self.assertIn("point_2d", schema["required"])
+        # Ultra-compact 4-key schema: s, t, p, e
+        self.assertEqual(schema["required"], ["s", "t", "p", "e"])
+        self.assertIn("acquire_resource", schema["properties"]["s"]["enum"])
+        self.assertNotIn("thought", schema["properties"])
 
         fake_body = json.dumps({
             "choices": [{
                 "message": {
                     "content": json.dumps({
-                        "thought": "Birch trunk directly ahead in range.",
-                        "prev_outcome": "succeeded",
-                        "subtask_id": "acquire_resource",
-                        "target_label": "birch_log",
-                        "point_2d": [130, 380],
-                        "needs_s3": False,
+                        "s": "acquire_resource",
+                        "t": "birch_log",
+                        "p": [130, 380],
+                        "e": False,
                     })
                 }
             }],
-            "usage": {"prompt_tokens": 350, "completion_tokens": 52},
+            "usage": {"prompt_tokens": 220, "completion_tokens": 22},
         }).encode("utf-8")
 
         class _FakeResp:
@@ -483,6 +502,7 @@ class TestLocalTacticalS2(unittest.TestCase):
         self.assertIsNotNone(dec)
         self.assertEqual(dec.subtask_id, "acquire_resource")
         self.assertEqual(dec.interaction_type, "mine")
+        self.assertEqual(dec.target_label, "birch_log")
         # Native [x=130, y=380] must be swapped to harness [y=380, x=130]
         self.assertEqual(dec.target_point_yx, [380, 130])
         self.assertEqual(meta["raw_point_xy"], [130, 380])
@@ -490,6 +510,17 @@ class TestLocalTacticalS2(unittest.TestCase):
         self.assertEqual(s2.stats.calls_ok, 1)
 
     def test_truncated_json_salvage(self) -> None:
+        # Compact s/t/p/e truncated payload
+        truncated_compact = '{"s": "hunt_target", "t": "sheep", "p": [610, 440], "e": fal'
+        parsed_c, salvaged_c = _parse_or_salvage_json(truncated_compact, set(SUBTASK_CATALOG.keys()))
+        self.assertTrue(salvaged_c)
+        self.assertIsNotNone(parsed_c)
+        self.assertEqual(parsed_c["subtask_id"], "hunt_target")
+        self.assertEqual(parsed_c["target_label"], "sheep")
+        self.assertEqual(parsed_c["point_2d"], [610, 440])
+        self.assertFalse(parsed_c["needs_s3"])
+
+        # Legacy schema truncated payload still supported
         truncated = (
             '{"thought": "Oak trunk right ahead", "prev_outcome": "in_progress", '
             '"subtask_id": "acquire_resource", "target_label": "oak_log", '
@@ -501,6 +532,15 @@ class TestLocalTacticalS2(unittest.TestCase):
         self.assertEqual(parsed["subtask_id"], "acquire_resource")
         self.assertEqual(parsed["point_2d"], [420, 510])
         self.assertEqual(parsed["target_label"], "oak_log")
+
+    def test_init_cmd_adapter_execution(self) -> None:
+        sim = _FakeSim()
+        adapter = MineStudioAdapter(sim=sim)
+        adapter.reset()
+        res = adapter.execute_cmd("/summon minecraft:sheep ~4 ~1 ~4", settle_ticks=2)
+        self.assertEqual(sim.env.cmds_executed, ["/summon minecraft:sheep ~4 ~1 ~4"])
+        self.assertEqual(sim.settle_steps, 2)
+        self.assertEqual(res.frame_rgb.shape, (224, 224, 3))
 
 
 class TestWave1Upgrades(unittest.TestCase):

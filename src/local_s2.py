@@ -91,21 +91,23 @@ def parse_qwen_point_xy_to_yx(pt_xy: Any) -> list[int] | None:
 
 
 def build_tactical_json_schema(allowed_subtasks: list[str]) -> dict[str, Any]:
-    """Build strict JSON schema enforced by ``llama-server`` constrained decoding."""
+    """Build ultra-compact 4-key JSON schema (~20-24 tokens) enforced by ``llama-server``.
+
+    Keys:
+    - ``s``: ``subtask_id`` (enum of allowed subtasks)
+    - ``t``: ``target_label`` (1-2 word target name)
+    - ``p``: Qwen native ``[x, y]`` in ``0..1000`` or ``null``
+    - ``e``: ``needs_s3`` boolean escalation flag
+    """
     return {
         "type": "object",
         "properties": {
-            "thought": {"type": "string"},
-            "prev_outcome": {
-                "type": "string",
-                "enum": ["succeeded", "in_progress", "failed", "none"],
-            },
-            "subtask_id": {
+            "s": {
                 "type": "string",
                 "enum": list(allowed_subtasks),
             },
-            "target_label": {"type": "string"},
-            "point_2d": {
+            "t": {"type": "string"},
+            "p": {
                 "anyOf": [
                     {
                         "type": "array",
@@ -116,17 +118,28 @@ def build_tactical_json_schema(allowed_subtasks: list[str]) -> dict[str, Any]:
                     {"type": "null"},
                 ]
             },
-            "needs_s3": {"type": "boolean"},
+            "e": {"type": "boolean"},
         },
-        "required": [
-            "thought",
-            "prev_outcome",
-            "subtask_id",
-            "target_label",
-            "point_2d",
-            "needs_s3",
-        ],
+        "required": ["s", "t", "p", "e"],
         "additionalProperties": False,
+    }
+
+
+def _normalize_tactical_dict(obj: dict[str, Any]) -> dict[str, Any]:
+    """Normalize either compact (``s/t/p/e``) or legacy (``subtask_id/...``) JSON dicts."""
+    subtask_id = obj.get("s") if "s" in obj else obj.get("subtask_id", "explore_for")
+    target_label = obj.get("t") if "t" in obj else obj.get("target_label", "")
+    point_2d = obj.get("p") if "p" in obj else obj.get("point_2d")
+    needs_s3 = obj.get("e") if "e" in obj else obj.get("needs_s3", False)
+    thought = obj.get("thought", "")
+    prev_outcome = obj.get("prev_outcome", "none")
+    return {
+        "subtask_id": str(subtask_id or "explore_for").strip(),
+        "target_label": str(target_label or "").strip(),
+        "point_2d": point_2d,
+        "needs_s3": bool(needs_s3),
+        "thought": str(thought or "").strip(),
+        "prev_outcome": str(prev_outcome or "none").strip(),
     }
 
 
@@ -134,9 +147,9 @@ def _parse_or_salvage_json(
     content: str,
     allowed_subtasks: set[str],
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Parse JSON response, or salvage partial fields if output was truncated at ``max_tokens``.
+    """Parse compact or legacy JSON response, or salvage partial fields if truncated.
 
-    Returns ``(parsed_dict_or_none, was_salvaged)``.
+    Returns ``(normalized_dict_or_none, was_salvaged)``.
     """
     text = (content or "").strip()
     if not text:
@@ -144,12 +157,12 @@ def _parse_or_salvage_json(
     try:
         obj = json.loads(text)
         if isinstance(obj, dict):
-            return obj, False
+            return _normalize_tactical_dict(obj), False
     except json.JSONDecodeError:
         pass
 
-    # Salvage already-emitted fields from truncated JSON
-    m_sub = re.search(r'"subtask_id"\s*:\s*"([^"]+)"', text)
+    # Salvage already-emitted fields from truncated JSON (supports compact s/t/p/e and legacy keys)
+    m_sub = re.search(r'"(?:s|subtask_id)"\s*:\s*"([^"]+)"', text)
     if not m_sub:
         return None, False
     subtask_id = m_sub.group(1).strip()
@@ -158,9 +171,9 @@ def _parse_or_salvage_json(
 
     m_thought = re.search(r'"thought"\s*:\s*"([^"]*)', text)
     m_prev = re.search(r'"prev_outcome"\s*:\s*"([^"]+)"', text)
-    m_label = re.search(r'"target_label"\s*:\s*"([^"]*)', text)
-    m_pt = re.search(r'"point_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]', text)
-    m_s3 = re.search(r'"needs_s3"\s*:\s*(true|false)', text, flags=re.IGNORECASE)
+    m_label = re.search(r'"(?:t|target_label)"\s*:\s*"([^"]*)', text)
+    m_pt = re.search(r'"(?:p|point_2d)"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]', text)
+    m_s3 = re.search(r'"(?:e|needs_s3)"\s*:\s*(true|false)', text, flags=re.IGNORECASE)
 
     point_2d: list[int] | None = None
     if m_pt:
@@ -181,16 +194,16 @@ def _parse_or_salvage_json(
 
 
 class LocalTacticalS2:
-    """Fast local tactical S2 (~500 ms) using ``Qwen3-VL-4B-Instruct`` via ``llama-server``."""
+    """Fast local tactical S2 (~300 ms) using ``Qwen3-VL-4B-Instruct`` via ``llama-server``."""
 
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:8080",
         model: str = "Qwen3VL-4B-Instruct-Q4_K_M",
         subtask_catalog: dict[str, Any] | None = None,
-        frame_max_dim: int = 512,
+        frame_max_dim: int = 384,
         jpeg_quality: int = 80,
-        max_tokens: int = 144,
+        max_tokens: int = 64,
         timeout_sec: float = 10.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -210,15 +223,15 @@ class LocalTacticalS2:
         ego_ids = [sid for sid, spec in self.subtask_catalog.items() if getattr(spec, "is_ego_primitive", False)]
         ego_str = "/".join(ego_ids) if ego_ids else "explore_for"
         return (
-            "You are a fast Minecraft tactical S2 controller. Output compact JSON only.\n"
-            f"Subtasks: {ids}.\n"
+            "Fast Minecraft tactical visual-grounding S2. Output compact JSON only: "
+            '{"s":subtask,"t":target_1_2_words,"p":[x,y]|null,"e":bool}.\n'
+            f"Subtasks (s): {ids}.\n"
             "Rules:\n"
-            "1. thought: <=8 words.\n"
-            "2. In mining range of target -> acquire_resource (not approach_target).\n"
-            "3. Digging down/mining stone & pitch<+30deg -> look_down (point_2d=null); once pitch>=+30deg -> acquire_resource on ground/stone.\n"
-            f"4. Stuck/occluded/no target -> {ego_str} (point_2d=null) or explore_for on open horizon.\n"
-            "5. Target subtasks -> native point_2d=[x,y] in 0..1000 (x=left->right, y=top->bottom); point directly at off-center targets.\n"
-            "6. needs_s3=true ONLY if directive satisfied, crafting/equip needed, or repeatedly blocked."
+            "1. In mining range -> acquire_resource (not approach_target).\n"
+            "2. Digging down/mining stone & pitch<+30deg -> look_down (p=null); once pitch>=+30deg -> acquire_resource on ground/stone.\n"
+            f"3. Stuck/occluded -> {ego_str} (p=null).\n"
+            "4. NEVER default p to [500,500]. Point p=[x,y] (0..1000, x=left->right, y=top->bottom) at the EXACT visible target pixel, or set s=\"explore_for\" and p=null if not clearly visible.\n"
+            "5. e=false by default. ONLY set e=true if target is completely absent after exploring, stuck after retrying, or a prerequisite tool/item is missing."
         )
 
     def health_check(self, timeout_sec: float = 2.0) -> bool:
@@ -348,12 +361,14 @@ class LocalTacticalS2:
             if prev_outcome not in ("succeeded", "in_progress", "failed", "none"):
                 prev_outcome = "none"
 
+            target_lbl = str(parsed.get("target_label", "")).strip()
+            obs_text = str(parsed.get("thought", "")).strip() or (f"{subtask_id}:{target_lbl}" if target_lbl else subtask_id)
             decision = LocalS2Decision(
-                observation=str(parsed.get("thought", "")).strip() or "tactical update",
+                observation=obs_text,
                 prev_outcome=prev_outcome,
                 subtask_id=subtask_id,
                 interaction_type=spec.interaction_type,
-                target_label=str(parsed.get("target_label", "")).strip(),
+                target_label=target_lbl,
                 target_point_yx=point_yx,
                 target_bbox_yxyx=None,
                 fallback_command=None,

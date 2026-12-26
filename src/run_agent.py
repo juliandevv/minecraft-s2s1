@@ -333,6 +333,12 @@ def main() -> None:
     parser.add_argument("--rich-s2", action="store_true", default=None, help="Send 3-frame temporal history + proprioception (pitch/yaw/y/disp) to S2")
     parser.add_argument("--reproject-3d", action="store_true", default=None, help="Re-project S2 2D target point via 3D pinhole ray onto live frame")
     parser.add_argument("--local-s2-url", type=str, default=None, help="Override local llama-server URL for 3-layer tactical S2")
+    parser.add_argument(
+        "--init-cmd",
+        action="append",
+        default=[],
+        help="Repeatable Minecraft slash command executed right after env.reset() (e.g. '/summon minecraft:sheep ~4 ~1 ~4')",
+    )
     parser.add_argument("--allow-gui", action="store_true")
     args = parser.parse_args()
 
@@ -397,9 +403,9 @@ def main() -> None:
             base_url=local_url,
             model=str(local_s2_cfg.get("model", "Qwen3VL-4B-Instruct-Q4_K_M")),
             subtask_catalog=local_catalog,
-            frame_max_dim=int(local_s2_cfg.get("frame_max_dim", 512)),
+            frame_max_dim=int(local_s2_cfg.get("frame_max_dim", 384)),
             jpeg_quality=int(local_s2_cfg.get("jpeg_quality", 80)),
-            max_tokens=int(local_s2_cfg.get("max_tokens", 144)),
+            max_tokens=int(local_s2_cfg.get("max_tokens", 64)),
             timeout_sec=float(local_s2_cfg.get("timeout_sec", 10.0)),
         )
         if not local_s2.health_check():
@@ -454,6 +460,12 @@ def main() -> None:
         biome=args.biome,
     )
     init_step = env.reset()
+    init_commands = list(sim_cfg.get("init_commands", []) or []) + list(args.init_cmd or [])
+    for cmd in init_commands:
+        cmd_clean = str(cmd).strip()
+        if cmd_clean and hasattr(env, "execute_cmd"):
+            init_step = env.execute_cmd(cmd_clean, settle_ticks=3)
+            print(f"[init-cmd] {cmd_clean}", flush=True)
     agent.reset()
 
     first_frame = init_step.frame_rgb

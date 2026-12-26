@@ -19,7 +19,7 @@ pause_on_replan = true         # ~0.5s pause for local Qwen3-VL-4B (~3x shorter 
 soft_replan_no_pause = true    # RTC-inspired continuous execution: only pause on hard triggers (init/vis_lost/stall/s3/hazard)
 temperature = 1.0
 max_cam_deg = 12.0
-cam_ema_alpha = 0.35           # Lightweight camera slew EMA smoothing (0.0 = disabled)
+cam_ema_alpha = 0.25           # Lightweight camera slew EMA smoothing (0.0 = disabled)
 scan_explore = false
 ego_primitives = true
 reproject_3d = true
@@ -45,9 +45,9 @@ enabled = true
 base_url = "http://127.0.0.1:8080"
 model = "Qwen3VL-4B-Instruct-Q4_K_M"
 poll_interval_sec = 10.0       # Event-driven tactical cadence; StateDetector wakes S2 immediately (~500ms)
-frame_max_dim = 512
+frame_max_dim = 384
 jpeg_quality = 80
-max_tokens = 144
+max_tokens = 64
 timeout_sec = 10.0
 
 [detector]
