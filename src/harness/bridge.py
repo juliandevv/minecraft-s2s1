@@ -127,6 +127,15 @@ def check_raw_material_wake(
     return None
 
 
+def should_skip_duplicate_s3_tools(
+    tick: int,
+    last_s3_tool_tick: int,
+    cooldown_ticks: int = 20,
+) -> bool:
+    """Guard against duplicate in-flight S3 tool batches arriving within ``cooldown_ticks``."""
+    return (tick - last_s3_tool_tick) < cooldown_ticks
+
+
 class HarnessBridge:
     """Thread-safe bridge between the 20 Hz System 1 loop and async S2/S3 workers."""
 

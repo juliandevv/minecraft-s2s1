@@ -191,6 +191,8 @@ def execute_fallback_command(
             return False, f"Unknown recipe '{recipe_name}' (valid: {', '.join(RECIPES)})", obs, info
 
         counts = inventory_counts(info)
+        if recipe_name == "crafting_table" and counts.get("crafting_table", 0) >= 1:
+            return True, "already have crafting_table", obs, info
         if recipe.requires_table and counts.get("crafting_table", 0) <= 0:
             return False, f"Cannot craft {recipe_name}: need crafting_table in inventory first", obs, info
 

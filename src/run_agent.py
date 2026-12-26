@@ -36,6 +36,7 @@ from harness.bridge import (
     StallUnstickReflex,
     check_raw_material_wake,
     should_pause_on_trigger,
+    should_skip_duplicate_s3_tools,
     should_wake_s2_on_s3,
 )
 from harness.detector import DetectorConfig, StateDetector, StepObservation
@@ -604,8 +605,12 @@ def main() -> None:
     last_s3_inv_counts = env.inventory_counts()
     last_s3_craftable = _format_craftable()
     last_s3_inv_trigger_tick = -1000
+    last_s3_tool_tick = -1000
     raw_wake_last_ticks: dict[str, int] = {}
     stall_reflex = StallUnstickReflex()
+    zero_gain_dig_down = 0
+    pending_reflex_queue: list[str] = []
+    excavation_items = ("dirt", "cobblestone", "stone", "coal", "iron_ore", "raw_iron", "gravel", "sand")
     s3_milestone_items = (
         "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log",
         "oak_planks", "birch_planks", "spruce_planks", "stick",
@@ -709,23 +714,37 @@ def main() -> None:
                         memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
                     any_tool_ok = False
                     if s3_dec.fallback_commands and not args.no_tools:
-                        for cmd in s3_dec.fallback_commands:
-                            ok, msg = env.execute_tool(cmd)
-                            tool_calls += 1
-                            if ok:
-                                any_tool_ok = True
-                            cur_inv_counts = env.inventory_counts()
-                            cur_inv_summary = env.inventory_summary()
+                        if should_skip_duplicate_s3_tools(tick, last_s3_tool_tick, cooldown_ticks=20):
                             with bridge.lock:
-                                if crafting_memory:
-                                    memory.add_tool_result(tick, cmd, ok, msg)
-                                memory.plan_state.record_tool_outcome(cmd, ok, msg)
-                                memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
-                                bridge.events.append({"tick": tick, "type": "tool", "cmd": cmd, "ok": ok, "msg": msg})
-                            print(f"[s3-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
-                        last_s3_inv_counts = dict(cur_inv_counts)
-                        last_s3_craftable = _format_craftable()
-                        last_s3_inv_trigger_tick = tick
+                                bridge.events.append({
+                                    "tick": tick,
+                                    "type": "s3_duplicate_tools_skipped",
+                                    "cmds": list(s3_dec.fallback_commands),
+                                    "last_s3_tool_tick": last_s3_tool_tick,
+                                })
+                            print(
+                                f"[s3-tool @ tick {tick}] skipped duplicate batch within 20t of tick {last_s3_tool_tick}",
+                                flush=True,
+                            )
+                        else:
+                            for cmd in s3_dec.fallback_commands:
+                                ok, msg = env.execute_tool(cmd)
+                                tool_calls += 1
+                                if ok:
+                                    any_tool_ok = True
+                                cur_inv_counts = env.inventory_counts()
+                                cur_inv_summary = env.inventory_summary()
+                                with bridge.lock:
+                                    if crafting_memory:
+                                        memory.add_tool_result(tick, cmd, ok, msg)
+                                    memory.plan_state.record_tool_outcome(cmd, ok, msg)
+                                    memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
+                                    bridge.events.append({"tick": tick, "type": "tool", "cmd": cmd, "ok": ok, "msg": msg})
+                                print(f"[s3-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
+                            last_s3_tool_tick = tick
+                            last_s3_inv_counts = dict(cur_inv_counts)
+                            last_s3_craftable = _format_craftable()
+                            last_s3_inv_trigger_tick = tick
                     if s3_dec.goal_complete:
                         goal_completed = True
                         with bridge.lock:
@@ -1050,10 +1069,37 @@ def main() -> None:
                 handoff_counts[sig.reason] = handoff_counts.get(sig.reason, 0) + 1
                 if sig.reason == "inventory_gain":
                     stall_reflex.reset()
+                    zero_gain_dig_down = 0
 
-                if sig.reason == "pose_stall" and auto_unstick_on_stall and ego_primitives:
-                    reflex_sub = stall_reflex.next_primitive()
-                    reflex_spec = get_subtask(reflex_sub)
+                # Track consecutive zero-gain dig_down completions to prevent pit-lip air-swing loops
+                dig_unstick_triggered = False
+                if sig.reason == "budget_expired" and active_subtask_id == "dig_down":
+                    dug_anything = any(
+                        cur_inv_counts.get(it, 0) > subtask_start_inv.get(it, 0)
+                        for it in excavation_items
+                    )
+                    if dug_anything:
+                        zero_gain_dig_down = 0
+                    else:
+                        zero_gain_dig_down += 1
+                        if zero_gain_dig_down >= 2 and ego_primitives:
+                            zero_gain_dig_down = 0
+                            pending_reflex_queue = ["turn_right"]
+                            dig_unstick_triggered = True
+                elif active_subtask_id != "dig_down" and active_target_label != "unstick":
+                    zero_gain_dig_down = 0
+
+                # Execute queued chained reflex (e.g., turn_right after jump_forward) or fresh unstick reflex
+                queued_reflex_sub: str | None = None
+                if dig_unstick_triggered:
+                    queued_reflex_sub = "jump_forward"
+                elif sig.reason == "budget_expired" and pending_reflex_queue and ego_primitives:
+                    queued_reflex_sub = pending_reflex_queue.pop(0)
+                elif sig.reason == "pose_stall" and auto_unstick_on_stall and ego_primitives:
+                    queued_reflex_sub = stall_reflex.next_primitive()
+
+                if queued_reflex_sub is not None:
+                    reflex_spec = get_subtask(queued_reflex_sub)
                     reflex_count += 1
                     active_subtask_id = reflex_spec.subtask_id
                     active_target_label = "unstick"
@@ -1072,13 +1118,13 @@ def main() -> None:
                         bridge.subtask_start_tick = tick
                         bridge.events.append({
                             "tick": tick,
-                            "type": "auto_unstick_reflex",
-                            "subtask": reflex_sub,
+                            "type": "dig_down_unstick_reflex" if dig_unstick_triggered else "auto_unstick_reflex",
+                            "subtask": queued_reflex_sub,
                             "streak": stall_reflex.streak,
                             "details": sig.details,
                         })
                     print(
-                        f"[reflex @ tick {tick}] pose_stall -> {reflex_sub} (streak={stall_reflex.streak}, details={sig.details})",
+                        f"[reflex @ tick {tick}] {sig.reason} -> {queued_reflex_sub} (streak={stall_reflex.streak}, details={sig.details})",
                         flush=True,
                     )
                 else:

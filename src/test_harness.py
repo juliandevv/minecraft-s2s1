@@ -34,6 +34,7 @@ from harness.bridge import (  # noqa: E402
     StallUnstickReflex,
     check_raw_material_wake,
     should_pause_on_trigger,
+    should_skip_duplicate_s3_tools,
     should_wake_s2_on_s3,
 )
 from harness.detector import DetectorConfig, StateDetector, StepObservation  # noqa: E402
@@ -933,11 +934,17 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         adapter.step_ego_primitive("dig_down", mask_profile="gathering", elapsed_ticks=2)
         self.assertEqual(sim.env.last_action["attack"], 1)
         self.assertEqual(sim.env.last_action["forward"], 1)
-        self.assertGreater(float(sim.env.last_action["camera"][0]), 0.0)
+        # Steeper +82 deg pitch target steps at +12 deg/tick from level
+        self.assertAlmostEqual(float(sim.env.last_action["camera"][0]), 12.0, places=2)
 
         adapter.step_ego_primitive("dig_down", mask_profile="gathering", elapsed_ticks=20)
         self.assertEqual(sim.env.last_action["attack"], 1)
         self.assertEqual(sim.env.last_action["forward"], 0)
+
+        # Second forward pulse on ticks 25..30 to step cleanly into shaft
+        adapter.step_ego_primitive("dig_down", mask_profile="gathering", elapsed_ticks=27)
+        self.assertEqual(sim.env.last_action["attack"], 1)
+        self.assertEqual(sim.env.last_action["forward"], 1)
 
         # Detector ignores dirt during dig_down, triggers inventory_gain on cobblestone >= 2
         det = StateDetector()
@@ -994,6 +1001,24 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         )
         self.assertAlmostEqual(res.camera_delta_deg[0], 8.0, places=3)
         self.assertAlmostEqual(res.camera_delta_deg[1], -4.0, places=3)
+
+    def test_idempotent_crafting_table_and_s3_duplicate_guard(self) -> None:
+        sim = _FakeSim()
+        info_has_table = {
+            "inventory": {
+                0: {"type": "oak_planks", "quantity": 8},
+                1: {"type": "crafting_table", "quantity": 1},
+            }
+        }
+        ok, msg, _, _ = execute_fallback_command(sim, "craft:crafting_table", {}, info_has_table)
+        self.assertTrue(ok)
+        self.assertIn("already have crafting_table", msg)
+        # Must NOT consume planks or issue any slash commands
+        self.assertEqual(sim.env.cmds_executed, [])
+
+        self.assertTrue(should_skip_duplicate_s3_tools(tick=901, last_s3_tool_tick=900, cooldown_ticks=20))
+        self.assertTrue(should_skip_duplicate_s3_tools(tick=919, last_s3_tool_tick=900, cooldown_ticks=20))
+        self.assertFalse(should_skip_duplicate_s3_tools(tick=920, last_s3_tool_tick=900, cooldown_ticks=20))
 
 
 if __name__ == "__main__":
