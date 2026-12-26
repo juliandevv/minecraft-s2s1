@@ -146,7 +146,7 @@ def main() -> None:
 
     import imageio.v2 as imageio
 
-    writer = imageio.get_writer(str(video_path), fps=int(target_hz), codec="libx264", quality=7)
+    writer = imageio.get_writer(str(video_path), fps=int(target_hz), codec="libx264")
     tick_dts: list[float] = []
     infer_dts: list[float] = []
     step_dts: list[float] = []
