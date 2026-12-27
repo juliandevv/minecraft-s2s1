@@ -302,6 +302,12 @@ class HarnessBridge:
                 gen,
             )
 
+    def read_recent_frames(self, count: int = 1, min_age_ticks: int = 5) -> list[np.ndarray]:
+        """Return up to ``count`` recent historical frames at least ``min_age_ticks`` old."""
+        with self.lock:
+            hist = [f.copy() for t, f in self.frame_history if (self.current_tick - t) >= min_age_ticks]
+            return hist[-count:] if count > 0 else []
+
     def read_for_s3(self) -> tuple[int, np.ndarray | None, str, str, str, str, str, str]:
         with self.lock:
             frame = None if self.latest_frame is None else self.latest_frame.copy()

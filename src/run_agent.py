@@ -29,6 +29,7 @@ import torch
 import urllib3.util.connection as urllib3_cn
 
 from adapters import MineStudioAdapter
+from agents.motion_agent import MotionAgent
 from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
 from harness.bridge import (
@@ -44,7 +45,7 @@ from harness.geometry import CameraPose, estimate_target_world_xyz, maybe_reproj
 from harness.interfaces import ActionAgent, EnvAdapter, GoalSpec, PolicyContext
 from harness.memory import LandmarkSnapshot, StructuredMemory, SubtaskRecord, make_landmark_thumb
 from harness.subtasks import SUBTASK_CATALOG, build_active_catalog, get_subtask
-from local_s2 import LocalTacticalS2
+from local_s2 import LocalTacticalS2, OpenHALocalS2
 from system2 import (
     SpatialSystem2Decision,
     SpatialSystem2Orchestrator,
@@ -92,7 +93,7 @@ def load_config(path: Path) -> dict[str, Any]:
 
 def local_s2_worker_loop(
     bridge: HarnessBridge,
-    local_s2: LocalTacticalS2,
+    local_s2: LocalTacticalS2 | OpenHALocalS2,
     goal: str,
     poll_interval_sec: float,
 ) -> None:
@@ -119,30 +120,54 @@ def local_s2_worker_loop(
 
         directive, target_hint = bridge.get_directive()
         eff_directive = directive or goal
-        decision, meta = local_s2.decide(
-            frame_rgb=frame,
-            directive=eff_directive,
-            target_hint=target_hint,
-            inventory_summary=inv_summary,
-            memory_text=memory_text,
-            handoff_reason=reason,
-            ticks_on_subtask=ticks_on_subtask,
-            policy_summary=policy_summary,
-            proprioception_text=proprio_text,
-        )
+        if isinstance(local_s2, OpenHALocalS2):
+            hist_frames = bridge.read_recent_frames(count=max(0, local_s2.n_frames - 1), min_age_ticks=5)
+            decision, meta = local_s2.decide(
+                frame_rgb=frame,
+                directive=eff_directive,
+                target_hint=target_hint,
+                inventory_summary=inv_summary,
+                memory_text=memory_text,
+                handoff_reason=reason,
+                ticks_on_subtask=ticks_on_subtask,
+                policy_summary=policy_summary,
+                proprioception_text=proprio_text,
+                history_frames=hist_frames,
+            )
+        else:
+            decision, meta = local_s2.decide(
+                frame_rgb=frame,
+                directive=eff_directive,
+                target_hint=target_hint,
+                inventory_summary=inv_summary,
+                memory_text=memory_text,
+                handoff_reason=reason,
+                ticks_on_subtask=ticks_on_subtask,
+                policy_summary=policy_summary,
+                proprioception_text=proprio_text,
+            )
         bridge.post_decision(tick, decision, frame, pose, meta, reason, gen=gen)
         if decision is not None:
             if meta.get("needs_s3") and reason != "s3_directive_update":
                 bridge.try_escalate_s3(tick, cooldown_ticks=200)
-            print(
-                f"[local-s2 @ tick {tick}] trigger={reason} gen={gen} subtask={decision.subtask_id} "
-                f"int={decision.interaction_type} target={decision.target_label!r} "
-                f"pt_yx={decision.target_point_yx} (raw_xy={meta.get('raw_point_xy')}) "
-                f"prev={decision.prev_outcome} needs_s3={meta.get('needs_s3')} "
-                f"({meta.get('latency_ms')} ms, tok={meta.get('input_tokens')}/{meta.get('output_tokens')}) "
-                f"| {decision.observation}",
-                flush=True,
-            )
+            if isinstance(local_s2, OpenHALocalS2):
+                print(
+                    f"[openha-s2 @ tick {tick}] trigger={reason} gen={gen} "
+                    f"motion={meta.get('motion')!r} subtask={decision.subtask_id} "
+                    f"frames={meta.get('n_frames')} ({meta.get('latency_ms')} ms, "
+                    f"tok={meta.get('input_tokens')}/{meta.get('output_tokens')})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[local-s2 @ tick {tick}] trigger={reason} gen={gen} subtask={decision.subtask_id} "
+                    f"int={decision.interaction_type} target={decision.target_label!r} "
+                    f"pt_yx={decision.target_point_yx} (raw_xy={meta.get('raw_point_xy')}) "
+                    f"prev={decision.prev_outcome} needs_s3={meta.get('needs_s3')} "
+                    f"({meta.get('latency_ms')} ms, tok={meta.get('input_tokens')}/{meta.get('output_tokens')}) "
+                    f"| {decision.observation}",
+                    flush=True,
+                )
         else:
             print(f"[local-s2 @ tick {tick}] ERROR: {meta}", flush=True)
 
@@ -301,13 +326,27 @@ def build_agent(
         )
         return "steve1", agent
 
+    if backend == "motion_policy":
+        agent = MotionAgent(
+            repo_id=str(s1_cfg.get("repo_id", "CraftJarvis/Minecraft-Motion_policy-2509")),
+            checkpoint_path=ckpt_override,
+            device="cuda",
+            dtype=dtype,
+            deterministic=det,
+            reset_memory_on_goal=reset_mem,
+            obs_size=(128, 128),
+            temperature=temp,
+            top_p=top_p,
+        )
+        return "motion_policy", agent
+
     raise ValueError(f"Unsupported backend: {backend}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Portable HiSTEVE Harness + ROCKET-3 / STEVE-1 runner")
     parser.add_argument("--config", type=Path, default=Path("configs/rocket3.toml"))
-    parser.add_argument("--backend", type=str, default=None, choices=["rocket3", "steve1"])
+    parser.add_argument("--backend", type=str, default=None, choices=["rocket3", "steve1", "motion_policy"])
     parser.add_argument("--checkpoint", type=str, default=None, help="Optional local checkpoint override")
     parser.add_argument(
         "--goal",
@@ -401,24 +440,37 @@ def main() -> None:
 
     local_s2_cfg = cfg.get("system2_local", {})
     three_layer = bool(local_s2_cfg.get("enabled", False)) or bool(args.local_s2_url)
-    local_s2: LocalTacticalS2 | None = None
+    local_s2: LocalTacticalS2 | OpenHALocalS2 | None = None
     s3: StrategicSystem3Orchestrator | None = None
     s2: SpatialSystem2Orchestrator | None = None
 
     if three_layer:
         local_url = args.local_s2_url or str(local_s2_cfg.get("base_url", "http://127.0.0.1:8080"))
-        # Exclude turn_left/turn_right from single-frame local S2 to prevent 20-tick turn oscillation;
-        # ROCKET-3 smoothly turns toward any off-center point_2d directly.
-        local_catalog = {k: v for k, v in active_catalog.items() if k not in ("turn_left", "turn_right")}
-        local_s2 = LocalTacticalS2(
-            base_url=local_url,
-            model=str(local_s2_cfg.get("model", "Qwen3VL-4B-Instruct-Q4_K_M")),
-            subtask_catalog=local_catalog,
-            frame_max_dim=int(local_s2_cfg.get("frame_max_dim", 384)),
-            jpeg_quality=int(local_s2_cfg.get("jpeg_quality", 80)),
-            max_tokens=int(local_s2_cfg.get("max_tokens", 64)),
-            timeout_sec=float(local_s2_cfg.get("timeout_sec", 10.0)),
-        )
+        local_mode = str(local_s2_cfg.get("mode", "tactical_json")).strip().lower()
+        if local_mode == "openha_motion":
+            local_s2 = OpenHALocalS2(
+                base_url=local_url,
+                model=str(local_s2_cfg.get("model", "openha-7b-Q4_K_M")),
+                frame_width=int(local_s2_cfg.get("frame_width", 384)),
+                frame_height=int(local_s2_cfg.get("frame_height", 216)),
+                n_frames=int(local_s2_cfg.get("n_frames", 2)),
+                max_tokens=int(local_s2_cfg.get("max_tokens", 24)),
+                timeout_sec=float(local_s2_cfg.get("timeout_sec", 10.0)),
+                motion_budget_ticks=int(local_s2_cfg.get("motion_budget_ticks", 40)),
+            )
+        else:
+            # Exclude turn_left/turn_right from single-frame local S2 to prevent 20-tick turn oscillation;
+            # ROCKET-3 smoothly turns toward any off-center point_2d directly.
+            local_catalog = {k: v for k, v in active_catalog.items() if k not in ("turn_left", "turn_right")}
+            local_s2 = LocalTacticalS2(
+                base_url=local_url,
+                model=str(local_s2_cfg.get("model", "Qwen3VL-4B-Instruct-Q4_K_M")),
+                subtask_catalog=local_catalog,
+                frame_max_dim=int(local_s2_cfg.get("frame_max_dim", 384)),
+                jpeg_quality=int(local_s2_cfg.get("jpeg_quality", 80)),
+                max_tokens=int(local_s2_cfg.get("max_tokens", 64)),
+                timeout_sec=float(local_s2_cfg.get("timeout_sec", 10.0)),
+            )
         if not local_s2.health_check():
             raise SystemExit(
                 f"3-layer mode enabled, but local llama-server is not healthy at {local_url}/health. "
@@ -480,18 +532,29 @@ def main() -> None:
     agent.reset()
 
     first_frame = init_step.frame_rgb
-    # Seed System 1 with an initial forward-horizon approach waypoint so tick 0..N is never a blank mask
-    agent.set_goal(
-        GoalSpec(
-            skill_id="explore_for",
-            instruction="Initial forward exploration toward visible horizon.",
-            interaction_type="approach",
-            target_point_yx=(460, 500),
-            goal_image=first_frame,
-            max_ticks=SUBTASK_CATALOG["explore_for"].default_budget_ticks,
-            metadata={"target_label": "horizon", "steve1_prompt": SUBTASK_CATALOG["explore_for"].fallback_text_prompt},
+    # Seed System 1 with an initial forward-horizon waypoint / motion so tick 0..N is never blank
+    if backend_name == "motion_policy":
+        agent.set_goal(
+            GoalSpec(
+                skill_id="explore_for",
+                instruction="Motion: move forward",
+                interaction_type="approach",
+                max_ticks=40,
+                metadata={"target_label": "move forward", "motion": "move forward"},
+            )
         )
-    )
+    else:
+        agent.set_goal(
+            GoalSpec(
+                skill_id="explore_for",
+                instruction="Initial forward exploration toward visible horizon.",
+                interaction_type="approach",
+                target_point_yx=(460, 500),
+                goal_image=first_frame,
+                max_ticks=SUBTASK_CATALOG["explore_for"].default_budget_ticks,
+                metadata={"target_label": "horizon", "steve1_prompt": SUBTASK_CATALOG["explore_for"].fallback_text_prompt},
+            )
+        )
     container = None
     stream = None
     if not args.no_video:
@@ -644,6 +707,8 @@ def main() -> None:
     ego_ticks = 0
     reflex_ticks = 0
     reflex_count = 0
+    use_ticks = 0
+    attack_ticks = 0
     reproject_hits = 0
     reproject_misses = 0
     waiting_for_handoff_replan = should_pause_on_trigger("init", pause_on_replan, soft_replan_no_pause)
@@ -878,7 +943,11 @@ def main() -> None:
                         target_bbox_yxyx=eff_box,
                         goal_image=eff_goal_frame,
                         max_ticks=dec.max_ticks,
-                        metadata={"target_label": dec.target_label, "steve1_prompt": spec.fallback_text_prompt},
+                        metadata={
+                            "target_label": dec.target_label,
+                            "motion": dec.observation,
+                            "steve1_prompt": spec.fallback_text_prompt,
+                        },
                     )
                     agent.set_goal(goal_spec)
                 subtask_switches += 1
@@ -1013,6 +1082,10 @@ def main() -> None:
                 cam_whips_ge20 += 1
 
             attack_active = step_res.attack_active
+            if attack_active:
+                attack_ticks += 1
+            if step_res.use_active:
+                use_ticks += 1
             terminated = step_res.terminated
 
             # Update snapshot for background S2 thread & log 4 Hz HUD state
@@ -1240,6 +1313,12 @@ def main() -> None:
         "tool_calls": tool_calls,
         "handoff_triggers": handoff_counts,
         "masked_counts": dict(env.masked_counts),
+        "action_rates": {
+            "attack_ticks": attack_ticks,
+            "attack_pct": round(100.0 * attack_ticks / max(1, len(tick_dts)), 2),
+            "use_ticks": use_ticks,
+            "use_pct": round(100.0 * use_ticks / max(1, len(tick_dts)), 2),
+        },
         "aux_heads": {
             "visibility_mean": round(float(np.mean(vis_samples)), 4) if vis_samples else None,
             "visibility_min": round(float(np.min(vis_samples)), 4) if vis_samples else None,

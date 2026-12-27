@@ -391,3 +391,210 @@ class LocalTacticalS2:
             self.stats.last_error = err_str[:300]
             self.stats.calls_err += 1
             return None, {"error": err_str[:200], "latency_ms": round(dt_ms, 1)}
+
+
+OPENHA_MOTION_SYSTEM_PROMPT = """You are an AI agent performing tasks in Minecraft based on given instructions and visual observations (screenshots). Your goal is to take the next optimal action to complete the task.
+
+## Action Space
+* move <direction> # Move in one or more of the following directions: forward, backward, right, left. You may combine directions (e.g., forward and left).
+* sprint # Sprint in the current movement direction.
+* sneak # Sneak; modifies movement in GUI and world.
+* turn <direction> # Turn the camera view. Supported directions: up, down, right, left, or combinations like left and down.
+* cursor move <direction> # Move the GUI cursor. Supported directions: up, down, right, left, or combinations like right and up.
+* jump
+* drop # Drop one item; Use Ctrl + drop to release the full stack.
+* swap # Swap items between hands.
+* switch hotbar # Switch to a different hotbar slot.
+* open inventory
+* close inventory
+* close gui
+* attack / mine # Use the main hand to attack or break a block.
+* place / use # Use or place the held item.
+* operate gui # Click or operate an element in the GUI.
+* choose
+
+If multiple actions are activated, use `, ` connect.
+
+## Continuously take action until the task is completed.
+Motion: motion action 
+## User Instruction"""
+
+_OPENHA_MOTION_RE = re.compile(r"Motion:\s*(.+?)(?=\n|$)", re.IGNORECASE)
+
+
+def _encode_png_exact(frame_rgb: np.ndarray, width: int = 384, height: int = 216) -> bytes:
+    img = Image.fromarray(frame_rgb)
+    if img.size != (width, height):
+        img = img.resize((width, height), Image.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def parse_openha_motion_response(content: str) -> tuple[str, str]:
+    """Parse OpenHA ``Motion: ...`` reply into ``(display_motion, normalized_motion)``.
+
+    Matches CraftJarvis/OpenHA normalization: ``", " -> ","`` and ``" / " -> "/"``.
+    """
+    text = (content or "").strip()
+    if not text:
+        return "none", "none"
+    m = _OPENHA_MOTION_RE.search(text)
+    raw = m.group(1).strip() if m else text.splitlines()[0].strip()
+    if not raw:
+        return "none", "none"
+    norm = raw.replace(", ", ",").replace(" / ", "/")
+    return raw, norm
+
+
+def infer_subtask_for_motion(normalized_motion: str) -> tuple[str, str]:
+    """Map an OpenHA motion string to ``(subtask_id, interaction_type)`` for harness masking.
+
+    Ensures ``place / use`` motions select the ``building`` action-mask profile so
+    ``use`` is never masked by ``MineStudioAdapter``.
+    """
+    low = (normalized_motion or "").lower()
+    if any(tok in low for tok in ("place", "use", "operate")):
+        return "place_block", "interact"
+    if any(tok in low for tok in ("attack", "mine")):
+        return "acquire_resource", "mine"
+    return "explore_for", "approach"
+
+
+class OpenHALocalS2:
+    """Async OpenHA-7B (``Q4_K_M`` GGUF via ``llama-server``) tactical S2 adapter.
+
+    Sends the exact OpenHA ``motion.txt`` system prompt + S3 directive + 1–2 recent
+    ``384x216`` frames and parses ``Motion: ...`` into ``LocalS2Decision`` for
+    ``MotionAgent`` (``Minecraft-Motion_policy-2509``).
+    """
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:11000",
+        model: str = "openha-7b-Q4_K_M",
+        frame_width: int = 384,
+        frame_height: int = 216,
+        n_frames: int = 2,
+        max_tokens: int = 24,
+        timeout_sec: float = 10.0,
+        motion_budget_ticks: int = 40,
+        system_prompt: str | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.frame_width = int(frame_width)
+        self.frame_height = int(frame_height)
+        self.n_frames = max(1, int(n_frames))
+        self.max_tokens = int(max_tokens)
+        self.timeout_sec = float(timeout_sec)
+        self.motion_budget_ticks = int(motion_budget_ticks)
+        self.stats = LocalS2Stats()
+        self._system_prompt = (system_prompt or OPENHA_MOTION_SYSTEM_PROMPT).strip()
+
+    def health_check(self, timeout_sec: float = 2.0) -> bool:
+        try:
+            req = urllib.request.Request(f"{self.base_url}/health", method="GET")
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def decide(
+        self,
+        frame_rgb: np.ndarray,
+        directive: str,
+        target_hint: str = "",
+        inventory_summary: str = "empty",
+        memory_text: str = "",
+        handoff_reason: str = "poll",
+        ticks_on_subtask: int = 0,
+        policy_summary: str = "",
+        proprioception_text: str = "",
+        history_frames: list[np.ndarray] | None = None,
+    ) -> tuple[LocalS2Decision | None, dict[str, Any]]:
+        """Run one OpenHA-7B motion prediction call via ``llama-server``."""
+        frames: list[np.ndarray] = []
+        if self.n_frames >= 2 and history_frames:
+            frames.extend(history_frames[-(self.n_frames - 1) :])
+        frames.append(frame_rgb)
+
+        instr = (directive or "Explore and gather resources.").strip()
+        if target_hint and target_hint.lower() not in instr.lower():
+            instr = f"{instr} (target: {target_hint.strip()})"
+
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": instr}]
+        total_img_bytes = 0
+        for fr in frames:
+            png_bytes = _encode_png_exact(fr, width=self.frame_width, height=self.frame_height)
+            total_img_bytes += len(png_bytes)
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            user_content.append(
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+            )
+
+        payload = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": self.max_tokens,
+            "cache_prompt": True,
+            "messages": [
+                {"role": "system", "content": self._system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        self.stats.calls_total += 1
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw_resp = json.loads(resp.read().decode("utf-8"))
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            self.stats.latencies_ms.append(dt_ms)
+
+            usage = raw_resp.get("usage") or {}
+            in_tok = int(usage.get("prompt_tokens", 0) or 0)
+            out_tok = int(usage.get("completion_tokens", 0) or 0)
+            self.stats.input_tokens += in_tok
+            self.stats.output_tokens += out_tok
+
+            content = (raw_resp["choices"][0]["message"]["content"] or "").strip()
+            raw_motion, norm_motion = parse_openha_motion_response(content)
+            subtask_id, interaction_type = infer_subtask_for_motion(norm_motion)
+
+            decision = LocalS2Decision(
+                observation=f"Motion: {raw_motion}",
+                prev_outcome="in_progress",
+                subtask_id=subtask_id,
+                interaction_type=interaction_type,
+                target_label=norm_motion,
+                target_point_yx=None,
+                target_bbox_yxyx=None,
+                fallback_command=None,
+                max_ticks=self.motion_budget_ticks,
+            )
+
+            self.stats.calls_ok += 1
+            return decision, {
+                "latency_ms": round(dt_ms, 1),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "image_bytes": total_img_bytes,
+                "n_frames": len(frames),
+                "motion": norm_motion,
+                "raw_output": content,
+                "needs_s3": False,
+            }
+        except Exception as exc:
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            err_str = f"{type(exc).__name__}: {exc}"
+            self.stats.last_error = err_str[:300]
+            self.stats.calls_err += 1
+            return None, {"error": err_str[:200], "latency_ms": round(dt_ms, 1)}

@@ -199,6 +199,7 @@ class MineStudioAdapter:
         if mask_enabled:
             env_action = apply_minecraft_action_mask(env_action, mask_profile, self.masked_counts)
         attack_active = int(np.asarray(env_action.get("attack", 0)).item()) != 0
+        use_active = int(np.asarray(env_action.get("use", 0)).item()) != 0
         if agent is not None and hasattr(agent, "record_env_action"):
             agent.record_env_action(env_action)
 
@@ -210,6 +211,7 @@ class MineStudioAdapter:
             terminated=bool(done),
             truncated=False,
             attack_active=attack_active,
+            use_active=use_active,
             camera_delta_deg=cam_delta,
         )
 

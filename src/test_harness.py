@@ -25,8 +25,11 @@ from agents.masking import (  # noqa: E402
 )
 from local_s2 import (  # noqa: E402
     LocalTacticalS2,
+    OpenHALocalS2,
     _parse_or_salvage_json,
     build_tactical_json_schema,
+    infer_subtask_for_motion,
+    parse_openha_motion_response,
     parse_qwen_point_xy_to_yx,
 )
 from harness.bridge import (  # noqa: E402
@@ -1091,6 +1094,36 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         self.assertEqual(sim.env.last_action["forward"], 1)
         self.assertEqual(sim.env.last_action["jump"], 1)
         self.assertLess(float(sim.env.last_action["camera"][0]), 0.0)
+
+    def test_openha_motion_parsing_and_config(self) -> None:
+        raw, norm = parse_openha_motion_response("Motion: move forward, attack / mine\n")
+        self.assertEqual(raw, "move forward, attack / mine")
+        self.assertEqual(norm, "move forward,attack/mine")
+
+        raw2, norm2 = parse_openha_motion_response("Motion: jump, place / use")
+        self.assertEqual(raw2, "jump, place / use")
+        self.assertEqual(norm2, "jump,place/use")
+
+        self.assertEqual(infer_subtask_for_motion("jump,place/use"), ("place_block", "interact"))
+        self.assertEqual(infer_subtask_for_motion("move forward,attack/mine"), ("acquire_resource", "mine"))
+        self.assertEqual(infer_subtask_for_motion("turn left,move forward"), ("explore_for", "approach"))
+
+        # Verify zero-shortcut config loads cleanly
+        import tomllib
+        cfg_path = SRC_DIR.parent / "configs" / "openha_motion.toml"
+        with cfg_path.open("rb") as f:
+            cfg = tomllib.load(f)
+        self.assertEqual(cfg["system1"]["backend"], "motion_policy")
+        self.assertFalse(cfg["system1"]["ego_primitives"])
+        self.assertFalse(cfg["system1"]["include_dig_down"])
+        self.assertFalse(cfg["system1"]["reproject_3d"])
+        self.assertTrue(cfg["system1"]["soft_replan_no_pause"])
+        self.assertEqual(cfg["system2_local"]["mode"], "openha_motion")
+        self.assertIn("11000", cfg["system2_local"]["base_url"])
+
+        # Verify OpenHALocalS2 instantiation
+        s2 = OpenHALocalS2(base_url=cfg["system2_local"]["base_url"])
+        self.assertIn("place / use", s2._system_prompt)
 
 
 if __name__ == "__main__":

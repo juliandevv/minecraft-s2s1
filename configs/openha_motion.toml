@@ -1,0 +1,70 @@
+# Zero-shortcut 3-layer stack on `ada` (RTX 3500 Ada 12 GB):
+# - S3 (Cloud Strategic): Gemini 3.5 Flash Lite (strategic directives + batched crafting/equip)
+# - S2 (Local Tactical): OpenHA-7B Q4_K_M + mmproj-F16 via llama-server on :11000 (~146-222 ms)
+# - S1 (Local Motor): CraftJarvis/Minecraft-Motion_policy-2509 (256-tick Transformer-XL, 20-50+ Hz)
+# Total VRAM: ~7.4 GB (S2 + S1) + ~0.9 GB (MineStudio) = ~8.3 GB / 12.0 GB (~3.7 GB headroom).
+
+[sim]
+target_hz = 20
+obs_size = [128, 128]
+render_size = [640, 360]
+gpu_render = false
+max_episode_ticks = 6000
+
+[system1]
+backend = "motion_policy"
+repo_id = "CraftJarvis/Minecraft-Motion_policy-2509"
+dtype = "bf16"
+deterministic = false
+reset_memory_on_goal = false       # Keep 256-tick Transformer-XL temporal context across rapid OpenHA motions
+pause_on_replan = false            # Continuous async RTC loop — S1 never freezes during 220 ms S2 calls
+soft_replan_no_pause = true
+temperature = 1.0
+max_cam_deg = 15.0
+cam_ema_alpha = 0.0
+scan_explore = false
+ego_primitives = false             # ZERO scripted primitives
+include_dig_down = false           # ZERO scripted dig_down
+auto_unstick_on_stall = false      # ZERO scripted unstick reflexes
+reproject_3d = false
+use_sam2 = false
+include_use_subtasks = true        # Allow place / use natively
+
+[system2]
+# Cloud System 3: strategic planner + batched crafting/equip tools
+provider = "google-genai"
+model = "gemini-3.5-flash-lite"
+media_resolution = "medium"
+thinking_level = "minimal"
+poll_interval_sec = 30.0
+frame_max_dim = 512
+max_records = 8
+max_landmarks = 6
+crafting_memory = true
+rich_s2 = true
+
+[system2_local]
+enabled = true
+mode = "openha_motion"
+base_url = "http://127.0.0.1:11000"
+model = "openha-7b-Q4_K_M"
+poll_interval_sec = 0.5            # ~2 Hz continuous visual-motion closed loop (221 ms latency)
+n_frames = 2
+frame_width = 384
+frame_height = 216
+max_tokens = 24
+motion_budget_ticks = 40
+timeout_sec = 10.0
+
+[detector]
+vis_low_threshold = 0.15
+vis_low_ticks = 50
+vis_drop_delta = 0.45
+vis_drop_sustain_ticks = 12
+val_drop_delta = 0.45
+val_drop_sustain_ticks = 30
+stall_window_ticks = 40
+stall_min_disp_m = 0.35
+cooldown_ticks = 40
+min_ticks_before_failure = 40
+min_inv_gain_for_handoff = 3

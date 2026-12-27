@@ -67,6 +67,7 @@ class EnvStepResult:
     terminated: bool = False
     truncated: bool = False
     attack_active: bool = False
+    use_active: bool = False
     camera_delta_deg: tuple[float, float] = (0.0, 0.0)
 
 
