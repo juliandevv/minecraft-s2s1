@@ -491,9 +491,6 @@ class OpenHALocalS2:
         self.motion_budget_ticks = int(motion_budget_ticks)
         self.stats = LocalS2Stats()
         self._system_prompt = (system_prompt or OPENHA_MOTION_SYSTEM_PROMPT).strip()
-        self._prev_directive: str = ""
-        self._prev_frame_b64: str | None = None
-        self._prev_response: str | None = None
 
     def health_check(self, timeout_sec: float = 2.0) -> bool:
         try:
@@ -518,61 +515,39 @@ class OpenHALocalS2:
     ) -> tuple[LocalS2Decision | None, dict[str, Any]]:
         """Run one OpenHA-7B motion prediction call via ``llama-server``.
 
-        Matches CraftJarvis/OpenHA ``gen_response()`` prompt format verbatim:
-        - Concatenates ``motion.txt`` + ``\\n`` + instruction in the first ``user`` turn.
-        - When ``n_frames >= 2`` and a previous turn exists for the same directive,
-          sends ``[user(prev_img + prompt), assistant(prev_motion), user(curr_img)]``.
+        Uses text-first ``user`` turn (``motion.txt`` + ``\\n`` + instruction + 1–2
+        ``384x216`` PNG frames) so ``llama-server --cache-reuse 256`` caches the
+        304-token system/instruction prefix (~145 ms 1-frame / ~220 ms 2-frame)
+        without greedy assistant-copying hysteresis.
         """
+        frames: list[np.ndarray] = []
+        if self.n_frames >= 2 and history_frames:
+            frames.extend(history_frames[-(self.n_frames - 1) :])
+        frames.append(frame_rgb)
+
         instr = (directive or "Explore and gather resources.").strip()
         if target_hint and target_hint.lower() not in instr.lower():
             instr = f"{instr} (target: {target_hint.strip()})"
 
-        png_bytes = _encode_png_exact(frame_rgb, width=self.frame_width, height=self.frame_height)
-        curr_b64 = base64.b64encode(png_bytes).decode("ascii")
-        total_img_bytes = len(png_bytes)
-
         prompt_text = f"{self._system_prompt}\n{instr}"
-        if (
-            self.n_frames >= 2
-            and self._prev_frame_b64 is not None
-            and self._prev_response is not None
-            and self._prev_directive == instr
-        ):
-            messages: list[dict[str, Any]] = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{self._prev_frame_b64}"}},
-                        {"type": "text", "text": prompt_text},
-                    ],
-                },
-                {"role": "assistant", "content": self._prev_response},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{curr_b64}"}},
-                    ],
-                },
-            ]
-            n_sent = 2
-        else:
-            messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{curr_b64}"}},
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            ]
-            n_sent = 1
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        total_img_bytes = 0
+        for fr in frames:
+            png_bytes = _encode_png_exact(fr, width=self.frame_width, height=self.frame_height)
+            total_img_bytes += len(png_bytes)
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            user_content.append(
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+            )
 
         payload = {
             "model": self.model,
             "temperature": 0.0,
             "max_tokens": self.max_tokens,
             "cache_prompt": True,
-            "messages": messages,
+            "messages": [
+                {"role": "user", "content": user_content},
+            ],
         }
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -600,11 +575,6 @@ class OpenHALocalS2:
             raw_motion, norm_motion = parse_openha_motion_response(content)
             subtask_id, interaction_type = infer_subtask_for_motion(norm_motion)
 
-            # Update 1-turn multi-turn history for next call
-            self._prev_directive = instr
-            self._prev_frame_b64 = curr_b64
-            self._prev_response = f"Motion: {raw_motion}"
-
             decision = LocalS2Decision(
                 observation=f"Motion: {raw_motion}",
                 prev_outcome="in_progress",
@@ -623,7 +593,7 @@ class OpenHALocalS2:
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "image_bytes": total_img_bytes,
-                "n_frames": n_sent,
+                "n_frames": len(frames),
                 "motion": norm_motion,
                 "raw_output": content,
                 "needs_s3": False,
