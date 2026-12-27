@@ -194,8 +194,9 @@ def draw_hud(
 
     y_cur = h - bot_h + 4
     if has_s3:
-        s3_line = f"S3 @{s3_tick}: {s3_dir}"
-        draw.text((8, y_cur), s3_line[:88], fill=(130, 215, 255, 255), font=font_sm)
+        s3_mode_tag = state.get("s3_mode_tag") or ""
+        s3_line = f"S3 @{s3_tick}{s3_mode_tag}: {s3_dir}"
+        draw.text((8, y_cur), s3_line[:92], fill=(130, 215, 255, 255), font=font_sm)
         y_cur += 16
 
     header = f"S2 {s2_age} [{s2_status}] {s2_lat_str}"
@@ -302,6 +303,16 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                     d3 = evt.get("decision") or {}
                     if d3.get("tactical_directive"):
                         state["s3_directive"] = d3["tactical_directive"]
+                    s3m = d3.get("s2_mode") or ""
+                    mc = d3.get("motion_command") or ""
+                    if s3m == "motion_then_ground" and mc:
+                        state["s3_mode_tag"] = f" [M->G:{mc}]"
+                    elif s3m == "motion" and mc:
+                        state["s3_mode_tag"] = f" [MOTION:{mc}]"
+                    elif s3m:
+                        state["s3_mode_tag"] = f" [{s3m.upper()}]"
+                    else:
+                        state["s3_mode_tag"] = ""
                     if d3.get("fallback_commands"):
                         state["s2_fb"] = ", ".join(str(c) for c in d3["fallback_commands"])
                 elif etype == "handoff_trigger":

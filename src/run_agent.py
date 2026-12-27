@@ -211,7 +211,9 @@ def s3_worker_loop(
         bridge.post_s3_decision(tick, decision, meta, reason)
         if decision is not None:
             print(
-                f"[s3 @ tick {tick}] trigger={reason} directive={decision.tactical_directive!r} "
+                f"[s3 @ tick {tick}] trigger={reason} mode={getattr(decision, 's2_mode', 'grounding')} "
+                f"motion={getattr(decision, 'motion_command', '')!r}({getattr(decision, 'motion_ticks', 0)}t) "
+                f"directive={decision.tactical_directive!r} "
                 f"hint={decision.target_hint!r} cmds={decision.fallback_commands} "
                 f"done={decision.goal_complete} ({meta.get('latency_ms')} ms, "
                 f"tok={meta.get('input_tokens')}/{meta.get('output_tokens')}) | {decision.observation}",
@@ -750,6 +752,8 @@ def main() -> None:
     waiting_for_handoff_replan = should_pause_on_trigger("init", pause_on_replan, soft_replan_no_pause)
     waiting_gen = init_gen if waiting_for_handoff_replan else 0
     replan_wait_start_tick = 0
+    s3_motion_phase_end_tick = -1
+    s3_motion_then_ground = False
     goal_completed = False
     subtask_switches = 0
     tool_calls = 0
@@ -863,30 +867,109 @@ def main() -> None:
                             flush=True,
                         )
                         break
-                    # Wake S2 on tool execution, first non-empty directive/hint, or target class change
-                    if should_wake_s2_on_s3(
-                        prev_dir,
-                        prev_hint,
-                        s3_dec.tactical_directive,
-                        s3_dec.target_hint,
-                        any_tool_ok=any_tool_ok,
+                    # If S3 requested an explicit Motion_policy phase (e.g. turn around or dig straight down through dirt),
+                    # execute it natively on Motion_policy first, then hand off to OpenHA grounding -> ROCKET-3.
+                    s3_mode = str(getattr(s3_dec, "s2_mode", "grounding") or "grounding").strip().lower()
+                    s3_motion_cmd = str(getattr(s3_dec, "motion_command", "") or "").strip()
+                    s3_motion_t = max(20, min(200, int(getattr(s3_dec, "motion_ticks", 60) or 60)))
+                    if (
+                        backend_name in ("dual_s1", "motion_policy")
+                        and s3_mode in ("motion", "motion_then_ground")
+                        and s3_motion_cmd
                     ):
-                        bridge.update_snapshot(
-                            tick,
-                            frame,
-                            cur_inv_summary,
-                            pose=cur_pose,
-                            craftable_text=_format_craftable(),
-                            proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        motion_goal = GoalSpec(
+                            skill_id="explore_for",
+                            instruction=f"Motion: {s3_motion_cmd}",
+                            interaction_type="approach",
+                            target_point_yx=None,
+                            goal_image=frame,
+                            max_ticks=s3_motion_t,
+                            metadata={"target_label": s3_motion_cmd, "motion": s3_motion_cmd},
                         )
-                        s3_gen = bridge.request_replan(tick, "s3_directive_update")
-                        if should_pause_on_trigger("s3_directive_update", pause_on_replan, soft_replan_no_pause):
-                            waiting_for_handoff_replan = True
-                            waiting_gen = s3_gen
-                            replan_wait_start_tick = tick
+                        agent.set_goal(motion_goal)
+                        subtask_switches += 1
+                        active_subtask_id = "explore_for"
+                        active_target_label = s3_motion_cmd
+                        active_interaction = "approach"
+                        subtask_start_tick = tick
+                        subtask_start_inv = dict(cur_inv_counts)
+                        s3_motion_phase_end_tick = tick + s3_motion_t
+                        s3_motion_then_ground = s3_mode == "motion_then_ground"
+                        detector.reset_subtask(
+                            tick=tick,
+                            subtask_id="explore_for",
+                            budget_ticks=s3_motion_t + 20,
+                            initial_inventory=subtask_start_inv,
+                            has_target_mask=False,
+                            subtask_spec=get_subtask("explore_for"),
+                            target_label=s3_motion_cmd,
+                            target_hint=s3_dec.target_hint,
+                        )
+                        with bridge.lock:
+                            bridge.subtask_start_tick = tick
+                            bridge.events.append({
+                                "tick": tick,
+                                "type": "switch",
+                                "subtask": "explore_for",
+                                "interaction": "motion",
+                                "target": s3_motion_cmd,
+                                "pt": None,
+                                "box": None,
+                                "mask_pct": 0.0,
+                                "reproj_3d": False,
+                                "s1_active": getattr(agent, "active_backend", backend_name),
+                                "s3_mode": s3_mode,
+                            })
+                        print(
+                            f"[s3-motion @ tick {tick}] mode={s3_mode} cmd={s3_motion_cmd!r} for {s3_motion_t}t -> then directive={s3_dec.tactical_directive!r}",
+                            flush=True,
+                        )
+                    else:
+                        s3_motion_phase_end_tick = -1
+                        s3_motion_then_ground = False
+                        # Wake S2 on tool execution, first non-empty directive/hint, or target class change
+                        if should_wake_s2_on_s3(
+                            prev_dir,
+                            prev_hint,
+                            s3_dec.tactical_directive,
+                            s3_dec.target_hint,
+                            any_tool_ok=any_tool_ok,
+                        ):
+                            bridge.update_snapshot(
+                                tick,
+                                frame,
+                                cur_inv_summary,
+                                pose=cur_pose,
+                                craftable_text=_format_craftable(),
+                                proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                            )
+                            s3_gen = bridge.request_replan(tick, "s3_directive_update")
+                            if should_pause_on_trigger("s3_directive_update", pause_on_replan, soft_replan_no_pause):
+                                waiting_for_handoff_replan = True
+                                waiting_gen = s3_gen
+                                replan_wait_start_tick = tick
 
-            # Consume any new System 2 decision (non-blocking)
+            # Transition from S3 Motion_policy phase -> OpenHA grounding (ROCKET-3) when motion_ticks elapse
+            if s3_motion_phase_end_tick >= 0 and tick >= s3_motion_phase_end_tick:
+                was_then_ground = s3_motion_then_ground
+                s3_motion_phase_end_tick = -1
+                s3_motion_then_ground = False
+                if was_then_ground:
+                    bridge.update_snapshot(
+                        tick,
+                        frame,
+                        cur_inv_summary,
+                        pose=cur_pose,
+                        craftable_text=_format_craftable(),
+                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                    )
+                    bridge.request_replan(tick, "motion_phase_done")
+                    print(f"[s3-motion @ tick {tick}] motion phase complete -> waking OpenHA grounding", flush=True)
+
+            # Consume any new System 2 decision (non-blocking; suppressed during active S3 motion phase)
             dec_item = bridge.consume_decision()
+            if dec_item is not None and s3_motion_phase_end_tick >= 0 and tick < s3_motion_phase_end_tick:
+                dec_item = None
             if dec_item is not None:
                 dec, dec_frame, dec_pose, dec_gen = dec_item
                 if waiting_for_handoff_replan and dec_gen < waiting_gen:

@@ -558,7 +558,31 @@ class StrategicSystem3Decision(BaseModel):
     )
     target_hint: str = Field(
         default="",
-        description="Short visual target name for local S2 (e.g. 'tree trunk', 'stone', 'dirt', 'crafting_table').",
+        description="Short visual target name for local S2 (e.g. 'oak_log', 'stone', 'dirt', 'sheep').",
+    )
+    s2_mode: Literal["grounding", "motion", "motion_then_ground"] = Field(
+        default="grounding",
+        description=(
+            "Execution mode for local S2 / Dual-S1: "
+            "'grounding' when target is clearly visible now (OpenHA grounding -> ROCKET-3); "
+            "'motion' for pure egocentric motion via Motion_policy; "
+            "'motion_then_ground' to FIRST run motion_command for motion_ticks via Motion_policy "
+            "(e.g. turn around to find trees, or pitch straight down and dig through dirt to expose stone) "
+            "and THEN switch to OpenHA grounding -> ROCKET-3 for tactical_directive."
+        ),
+    )
+    motion_command: str = Field(
+        default="",
+        description=(
+            "Motion_policy command for 'motion' or 'motion_then_ground' "
+            "(e.g. 'turn down,attack/mine', 'turn right', 'turn left', 'move forward,jump', 'turn up,move forward,jump')."
+        ),
+    )
+    motion_ticks: int = Field(
+        default=60,
+        ge=20,
+        le=200,
+        description="Duration in ticks (20 ticks = 1s) for the Motion_policy phase before handing off to grounding.",
     )
     fallback_commands: list[str] = Field(
         default_factory=list,
@@ -669,8 +693,16 @@ class StrategicSystem3Orchestrator:
             f"Always equip wooden_pickaxe before mining stone.\n"
             f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
             f"3. Respect PlanState failed attempts, DEPS failure explanations, and exhausted zones: if a zone is exhausted, instruct local S2 to relocate >=15m away before retrying that target.\n"
-            f"4. Set tactical_directive to a concise, action-canonical instruction for the single next physical action local S2 should execute AFTER those commands (e.g., 'Chop oak_log', 'Mine cobblestone', 'Hunt sheep', 'Explore for oak trees'). NEVER start a directive with 'Approach ...' when the goal is to mine, chop, or hunt. If the agent needs a surface target (like sheep or trees) and is underground / surrounded by stone or dirt walls in the frame, direct it to climb out to the surface ('Climb out of pit via staircase_out to hunt sheep').\n"
-            f"5. Before setting goal_complete=true, verify EVERY SINGLE required item named in GOAL is present in INVENTORY (e.g. if GOAL asks for stone_pickaxe, stone_sword, AND furnace, do NOT set goal_complete=true until ALL THREE are in INVENTORY!). As soon as ALL required items are verified in INVENTORY (and any requested equip is done), IMMEDIATELY set goal_complete=true with empty fallback_commands=[].\n"
+            f"4. Set tactical_directive to a concise, natural CraftJarvis-style instruction for the NEXT physical target action AFTER any fallback_commands complete "
+            f"(e.g., 'Mine the oak log from the tree.', 'Mine the stone block.', 'Kill the sheep.'). "
+            f"NEVER put crafting/equipping instructions in tactical_directive (fallback_commands execute immediately in 1 tick!). "
+            f"NEVER start tactical_directive with 'Approach ...' when the goal is to mine, chop, or hunt.\n"
+            f"5. Choose s2_mode carefully to coordinate Dual-S1 (ROCKET-3 for visible targets vs Motion_policy for egocentric motion/search/digging):\n"
+            f"   - If the desired target (tree trunk/oak_log, gray stone/cobblestone, sheep) IS clearly visible in the frame: set s2_mode='grounding', motion_command=''.\n"
+            f"   - If the desired target is NOT visible in the frame (e.g. facing bare rock when you need wood logs, or facing a wall): set s2_mode='motion_then_ground', motion_command='turn right' (or 'turn left' or 'move forward,jump'), motion_ticks=45, and tactical_directive='Mine the oak log from the tree.' (or target).\n"
+            f"   - CRITICAL FOR STONE IN FOREST/GRASS: When you have a pickaxe (or are crafting+equipping wooden_pickaxe in this turn's fallback_commands) and need stone/cobblestone, if NO gray stone is visibly exposed in the frame, remember stone is 2-4 blocks UNDERNEATH the grass/dirt! Set s2_mode='motion_then_ground', motion_command='turn down,attack/mine', motion_ticks=120, tactical_directive='Mine the stone block.', target_hint='stone'. If you already dug some dirt and still don't see gray stone, emit another s2_mode='motion_then_ground' with motion_command='turn down,attack/mine', motion_ticks=120!\n"
+            f"   - If trapped in a pit/hole and needing a surface target (trees/sheep): set s2_mode='motion_then_ground', motion_command='turn up,move forward,jump', motion_ticks=60.\n"
+            f"6. Before setting goal_complete=true, verify EVERY SINGLE required item named in GOAL is present in INVENTORY (e.g. if GOAL asks for stone_pickaxe, stone_sword, AND furnace, do NOT set goal_complete=true until ALL THREE are in INVENTORY!). As soon as ALL required items are verified in INVENTORY (and any requested equip is done), IMMEDIATELY set goal_complete=true with empty fallback_commands=[].\n"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )

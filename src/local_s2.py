@@ -547,28 +547,50 @@ def parse_openha_grounding_response(
     no_approach: bool = True,
     default_interaction: str = "mine",
 ) -> tuple[str, list[int] | None]:
-    """Parse OpenHA ``Grounding: ... (x,y)`` into ``(interaction_type, point_yx)``.
+    """Parse OpenHA ``Grounding: ... (x,y)`` into ``(interaction_type, point_yx)``."""
+    g_type, point_yx, _obj = parse_openha_grounding_with_label(
+        content,
+        no_approach=no_approach,
+        default_interaction=default_interaction,
+    )
+    return g_type, point_yx
+
+
+def parse_openha_grounding_with_label(
+    content: str,
+    *,
+    no_approach: bool = True,
+    default_interaction: str = "mine",
+) -> tuple[str, list[int] | None, str]:
+    """Parse OpenHA ``Grounding: <verb> <object_label>(x,y)`` into ``(interaction_type, point_yx, object_label)``.
 
     Applies CraftJarvis ``grounding_no_approach`` when ``no_approach=True`` so
     ``Approach`` remaps to ``default_interaction`` (``mine`` or ``hunt``).
     """
     gm = _OPENHA_GROUNDING_RE.search(content or "")
     if not gm:
-        return "none", None
+        return "none", None, ""
     body = gm.group(1).strip()
     low = body.lower()
+    verb_len = 0
     if low.startswith("mine"):
-        g_type = "mine"
-    elif low.startswith("kill") or low.startswith("hunt"):
-        g_type = "hunt"
+        g_type, verb_len = "mine", 4
+    elif low.startswith("kill"):
+        g_type, verb_len = "hunt", 4
+    elif low.startswith("hunt"):
+        g_type, verb_len = "hunt", 4
     elif low.startswith("approach"):
-        g_type = default_interaction if no_approach else "approach"
-    elif low.startswith("right click") or low.startswith("use") or low.startswith("interact"):
-        g_type = "interact"
+        g_type, verb_len = (default_interaction if no_approach else "approach"), 8
+    elif low.startswith("right click"):
+        g_type, verb_len = "interact", 11
+    elif low.startswith("use"):
+        g_type, verb_len = "interact", 3
+    elif low.startswith("interact"):
+        g_type, verb_len = "interact", 8
     elif low.startswith("explore"):
-        g_type = "explore"
+        g_type, verb_len = "explore", 7
     else:
-        g_type = "none"
+        g_type, verb_len = "none", 0
 
     pts = _OPENHA_POINT_RE.findall(body)
     point_yx: list[int] | None = None
@@ -576,7 +598,51 @@ def parse_openha_grounding_response(
         x = int(round(sum(float(p[0]) for p in pts) / len(pts)))
         y = int(round(sum(float(p[1]) for p in pts) / len(pts)))
         point_yx = [max(0, min(1000, y)), max(0, min(1000, x))]
-    return g_type, point_yx
+
+    rest = body[verb_len:].strip()
+    obj_label = re.sub(r"\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*\)", "", rest).strip()
+    obj_label = re.sub(r"<\|[^|]+\|>", "", obj_label).strip().lower()
+    return g_type, point_yx, obj_label
+
+
+_TARGET_FAMILIES: dict[str, tuple[str, ...]] = {
+    "wood": ("log", "wood", "tree", "trunk", "oak", "birch", "spruce", "jungle", "acacia"),
+    "stone": ("stone", "cobble", "rock", "granite", "diorite", "andesite", "coal", "iron", "ore"),
+    "dirt": ("dirt", "grass", "soil", "ground", "gravel", "sand"),
+    "mob": ("sheep", "cow", "pig", "chicken", "mob", "animal", "zombie", "skeleton"),
+}
+
+
+def grounding_matches_target_hint(object_label: str, target_hint: str) -> bool:
+    """Return False if OpenHA grounded an obviously wrong object class (e.g. cobblestone when S3 wants oak_log)."""
+    obj = (object_label or "").strip().lower()
+    hint = (target_hint or "").strip().lower()
+    if not obj or not hint:
+        return True
+    # Reject GUI/crafting hallucinations when trying to mine world blocks
+    if any(k in obj for k in ("crafting", "slot", "gui", "inventory")):
+        return False
+
+    hint_fam = None
+    for fam, kws in _TARGET_FAMILIES.items():
+        if any(k in hint for k in kws):
+            hint_fam = fam
+            break
+    if hint_fam is None:
+        return True
+
+    obj_fam = None
+    for fam, kws in _TARGET_FAMILIES.items():
+        if any(k in obj for k in kws):
+            obj_fam = fam
+            break
+    if obj_fam is None:
+        return True
+
+    # Allow digging dirt when searching for stone (stone is underneath dirt)
+    if hint_fam == "stone" and obj_fam == "dirt":
+        return True
+    return obj_fam == hint_fam
 
 
 def _encode_png_exact(frame_rgb: np.ndarray, width: int = 384, height: int = 216) -> bytes:
@@ -786,21 +852,36 @@ class OpenHALocalS2:
                 if any(w in low_instr for w in ("kill", "hunt", "sheep", "cow", "pig", "mob", "zombie"))
                 else "mine"
             )
-            g_type, point_yx = parse_openha_grounding_response(
+            g_type, point_yx, obj_label = parse_openha_grounding_with_label(
                 content,
                 no_approach=self.no_approach,
                 default_interaction=default_int,
             )
 
-            if self.prompt_mode in ("grounding", "grounding_coa", "mix") and g_type in ("mine", "hunt", "approach", "interact") and point_yx is not None:
+            class_ok = grounding_matches_target_hint(obj_label, target_hint)
+            if (
+                self.prompt_mode in ("grounding", "grounding_coa", "mix")
+                and g_type in ("mine", "hunt", "approach", "interact")
+                and point_yx is not None
+                and class_ok
+            ):
                 subtask_id = (
                     "acquire_resource"
                     if g_type == "mine"
                     else ("hunt_target" if g_type == "hunt" else ("place_block" if g_type == "interact" else "approach_target"))
                 )
                 interaction_type = g_type
-                obs_text = f"Grounding: {g_type} {point_yx}"
-                target_lbl = target_hint or g_type
+                obs_text = f"Grounding: {g_type} {obj_label or target_hint} {point_yx}".strip()
+                target_lbl = obj_label or target_hint or g_type
+            elif self.prompt_mode in ("grounding", "grounding_coa", "mix") and not class_ok:
+                # Wrong-class grounding (e.g. cobblestone when wanting oak_log) -> hand off to Motion_policy search
+                self._search_toggle = not getattr(self, "_search_toggle", False)
+                search_m = "turn right" if self._search_toggle else "move forward,jump"
+                subtask_id, interaction_type = "explore_for", "approach"
+                point_yx = None
+                norm_motion = search_m
+                obs_text = f"Motion: {search_m}"
+                target_lbl = f"search:{target_hint}" if target_hint else search_m
             else:
                 subtask_id, interaction_type = infer_subtask_for_motion(norm_motion)
                 point_yx = None

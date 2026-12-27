@@ -1204,6 +1204,34 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         self.assertEqual(cfg["system2_local"]["mode"], "openha_grounding_coa")
         self.assertTrue(cfg["system2_local"]["no_approach"])
 
+        # Semantic target-class guard rejects wrong-class groundings (e.g. cobblestone when wanting oak_log)
+        from local_s2 import grounding_matches_target_hint, parse_openha_grounding_with_label
+
+        g_t, pt_c, lbl_c = parse_openha_grounding_with_label("Grounding: Mine cobblestone(517,867)")
+        self.assertEqual((g_t, pt_c, lbl_c), ("mine", [867, 517], "cobblestone"))
+        self.assertFalse(grounding_matches_target_hint("cobblestone", "tree trunk"))
+        self.assertFalse(grounding_matches_target_hint("crafting table", "oak_log"))
+        self.assertTrue(grounding_matches_target_hint("oak log", "tree trunk"))
+        self.assertTrue(grounding_matches_target_hint("dirt", "stone"))
+        self.assertTrue(grounding_matches_target_hint("stone", "stone"))
+
+        try:
+            from system2 import StrategicSystem3Decision
+
+            s3d = StrategicSystem3Decision(
+                observation="Need stone beneath dirt.",
+                tactical_directive="Mine the stone block.",
+                target_hint="stone",
+                s2_mode="motion_then_ground",
+                motion_command="turn down,attack/mine",
+                motion_ticks=120,
+            )
+            self.assertEqual(s3d.s2_mode, "motion_then_ground")
+            self.assertEqual(s3d.motion_command, "turn down,attack/mine")
+            self.assertEqual(s3d.motion_ticks, 120)
+        except ModuleNotFoundError:
+            pass
+
 
 if __name__ == "__main__":
     unittest.main()
