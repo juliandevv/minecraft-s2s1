@@ -21,7 +21,8 @@ temperature = 1.0              # Ablation showed T<0.8 + top-p freezes camera on
 max_cam_deg = 12.0             # Safety slew-rate ceiling above natural p95 (10 deg/tick)
 cam_ema_alpha = 0.20           # Light camera slew EMA smoothing (20% prev, 80% new; 0.0 = disabled)
 scan_explore = false           # Use Gemini never-blank approach pointing
-ego_primitives = true          # Design 1: back_up, jump_forward, dig_down, turn_left/right, level_pitch, look_down
+ego_primitives = true          # Design 1: back_up, jump_forward, dig_down, staircase_out, turn_left/right, level_pitch, look_down
+include_dig_down = true        # Set false for Ablation A (-dig_down)
 auto_unstick_on_stall = true   # Subsumption reflex on pose_stall: jump_forward -> back_up -> turn_right
 reproject_3d = true            # Design 1: 2D->3D pinhole ray re-projection onto live frame during async polls
 use_sam2 = true                # one-shot facebook/sam2.1-hiera-tiny (~155 MB) for tight 2-3 block masks

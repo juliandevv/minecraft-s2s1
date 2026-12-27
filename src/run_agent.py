@@ -337,6 +337,7 @@ def main() -> None:
     parser.add_argument("--scan-explore", action="store_true", default=None, help="Use smooth deterministic pan-and-step scan for explore_for instead of ROCKET-3")
     parser.add_argument("--crafting-memory", action="store_true", default=None, help="Record tool outcomes in StructuredMemory and show craftable_now to S2")
     parser.add_argument("--ego-primitives", action="store_true", default=None, help="Enable ego-centric escape/reposition ('home') primitives (back_up, turn_left/right, level_pitch, look_down)")
+    parser.add_argument("--no-dig-down", action="store_true", help="Exclude dig_down primitive from S2 catalog (for ablation testing)")
     parser.add_argument("--rich-s2", action="store_true", default=None, help="Send 3-frame temporal history + proprioception (pitch/yaw/y/disp) to S2")
     parser.add_argument("--reproject-3d", action="store_true", default=None, help="Re-project S2 2D target point via 3D pinhole ray onto live frame")
     parser.add_argument("--local-s2-url", type=str, default=None, help="Override local llama-server URL for 3-layer tactical S2")
@@ -388,12 +389,14 @@ def main() -> None:
     ego_primitives = bool(s1_cfg.get("ego_primitives", False)) if args.ego_primitives is None else args.ego_primitives
     auto_unstick_on_stall = bool(s1_cfg.get("auto_unstick_on_stall", True))
     include_use_subtasks = bool(s1_cfg.get("include_use_subtasks", False))
+    include_dig_down = False if args.no_dig_down else bool(s1_cfg.get("include_dig_down", True))
     rich_s2 = bool(s2_cfg.get("rich_s2", False)) if args.rich_s2 is None else args.rich_s2
     reproject_3d = bool(s1_cfg.get("reproject_3d", False)) if args.reproject_3d is None else args.reproject_3d
 
     active_catalog = build_active_catalog(
         ego_primitives=ego_primitives,
         include_use_subtasks=include_use_subtasks,
+        include_dig_down=include_dig_down,
     )
 
     local_s2_cfg = cfg.get("system2_local", {})
@@ -1258,6 +1261,7 @@ def main() -> None:
             "scan_explore": scan_explore,
             "crafting_memory": crafting_memory,
             "ego_primitives": ego_primitives,
+            "include_dig_down": include_dig_down,
             "auto_unstick_on_stall": auto_unstick_on_stall,
             "rich_s2": rich_s2,
             "reproject_3d": reproject_3d,

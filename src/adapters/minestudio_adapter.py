@@ -81,6 +81,19 @@ def execute_ego_primitive_action(
         # Pitch steeply toward +82 deg (nearly straight down at feet — always within 1.5 m reach)
         max_pitch_step = 12.0 if cur_pitch < 78.0 else 3.0
         env_action["camera"] = np.array([_pitch_step(82.0, max_pitch_step), 0.0], dtype=np.float32)
+    elif subtask_id == "staircase_out":
+        # Carve a 1x2 staircase upward and walk/jump out of a deep mining pit
+        if elapsed_ticks < 25:
+            env_action["attack"] = 1
+            env_action["camera"] = np.array([_pitch_step(-25.0, 10.0), 0.0], dtype=np.float32)
+        elif elapsed_ticks < 45:
+            env_action["attack"] = 1
+            env_action["forward"] = 1
+            env_action["camera"] = np.array([_pitch_step(15.0, 10.0), 0.0], dtype=np.float32)
+        else:
+            env_action["forward"] = 1
+            env_action["jump"] = 1
+            env_action["camera"] = np.array([_pitch_step(-10.0, 8.0), 0.0], dtype=np.float32)
     elif subtask_id == "turn_left":
         env_action["camera"] = np.array([_pitch_step(0.0, 5.0), -4.5], dtype=np.float32)
     elif subtask_id == "turn_right":

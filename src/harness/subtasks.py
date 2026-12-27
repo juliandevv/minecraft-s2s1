@@ -232,7 +232,7 @@ SUBTASK_CATALOG: dict[str, SubtaskSpec] = {
     ),
     "dig_down": SubtaskSpec(
         subtask_id="dig_down",
-        description="Pitch down (~+68 deg) and continuously dig through dirt/grass to expose stone and mine cobblestone.",
+        description="Pitch down (~+82 deg) and continuously dig through dirt/grass to expose stone and mine cobblestone.",
         interaction_type="none",
         interaction_id=-1,
         action_mask_profile="gathering",
@@ -244,6 +244,20 @@ SUBTASK_CATALOG: dict[str, SubtaskSpec] = {
         is_ego_primitive=True,
         fallback_text_prompt="dig down",
     ),
+    "staircase_out": SubtaskSpec(
+        subtask_id="staircase_out",
+        description="Carve a 1x2 staircase upward and walk/jump out of a deep mining pit back to the surface.",
+        interaction_type="none",
+        interaction_id=-1,
+        action_mask_profile="gathering",
+        default_budget_ticks=60,
+        progress_signals=("pose_displacement",),
+        failure_signatures=("budget_expired",),
+        completion_criterion="climbed_out_of_pit",
+        requires_target_mask=False,
+        is_ego_primitive=True,
+        fallback_text_prompt="climb up",
+    ),
 }
 
 # ROCKET-3 empirically emits USE%=0% on interact_target / place_block; exclude from S2 catalogs unless opt-in.
@@ -253,6 +267,7 @@ DEAD_USE_SUBTASKS: frozenset[str] = frozenset({"interact_target", "place_block"}
 def build_active_catalog(
     ego_primitives: bool = True,
     include_use_subtasks: bool = False,
+    include_dig_down: bool = True,
 ) -> dict[str, SubtaskSpec]:
     """Filter ``SUBTASK_CATALOG`` for S2/local-S2 based on enabled capabilities."""
     out: dict[str, SubtaskSpec] = {}
@@ -260,6 +275,8 @@ def build_active_catalog(
         if not ego_primitives and spec.is_ego_primitive:
             continue
         if not include_use_subtasks and k in DEAD_USE_SUBTASKS:
+            continue
+        if not include_dig_down and k == "dig_down":
             continue
         out[k] = spec
     return out

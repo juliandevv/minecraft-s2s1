@@ -1058,6 +1058,39 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         # Local S2 prompt explicitly overrides 'Explore'/'Relocate' when target is visible
         s2 = LocalTacticalS2(subtask_catalog=SUBTASK_CATALOG)
         self.assertIn("Even if the directive says 'Explore' or 'Relocate'", s2._system_prompt)
+        self.assertIn("staircase_out", s2._system_prompt)
+
+    def test_wave5d_staircase_out_and_include_dig_down_flag(self) -> None:
+        cat_default = build_active_catalog(ego_primitives=True, include_dig_down=True)
+        self.assertIn("dig_down", cat_default)
+        self.assertIn("staircase_out", cat_default)
+        self.assertEqual(cat_default["staircase_out"].default_budget_ticks, 60)
+
+        cat_no_dig = build_active_catalog(ego_primitives=True, include_dig_down=False)
+        self.assertNotIn("dig_down", cat_no_dig)
+        self.assertIn("staircase_out", cat_no_dig)
+
+        sim = _FakeSim()
+        adapter = MineStudioAdapter(sim=sim)
+        adapter.reset()
+
+        # Phase 1 (ticks 0..24): pitch up (-25 deg), attack=1
+        adapter.step_ego_primitive("staircase_out", mask_profile="gathering", elapsed_ticks=5)
+        self.assertEqual(sim.env.last_action["attack"], 1)
+        self.assertEqual(sim.env.last_action["forward"], 0)
+        self.assertLess(float(sim.env.last_action["camera"][0]), 0.0)
+
+        # Phase 2 (ticks 25..44): pitch down (+15 deg), attack=1, forward=1
+        adapter.step_ego_primitive("staircase_out", mask_profile="gathering", elapsed_ticks=30)
+        self.assertEqual(sim.env.last_action["attack"], 1)
+        self.assertEqual(sim.env.last_action["forward"], 1)
+        self.assertGreater(float(sim.env.last_action["camera"][0]), 0.0)
+
+        # Phase 3 (ticks 45..59): pitch slightly up (-10 deg), forward=1, jump=1
+        adapter.step_ego_primitive("staircase_out", mask_profile="gathering", elapsed_ticks=50)
+        self.assertEqual(sim.env.last_action["forward"], 1)
+        self.assertEqual(sim.env.last_action["jump"], 1)
+        self.assertLess(float(sim.env.last_action["camera"][0]), 0.0)
 
 
 if __name__ == "__main__":

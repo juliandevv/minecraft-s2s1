@@ -396,9 +396,10 @@ class SpatialSystem2Orchestrator:
         craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
         ego_hint = (
             "If stuck in leaves/wall, looking steeply up/down, or no target is visible, use an ego-reposition subtask "
-            "('back_up', 'jump_forward', 'dig_down', 'turn_left', 'turn_right', 'level_pitch', or 'look_down') with null target_point_yx. "
+            "('back_up', 'jump_forward', 'dig_down', 'staircase_out', 'turn_left', 'turn_right', 'level_pitch', or 'look_down') with null target_point_yx. "
             "When you have a pickaxe and need stone/cobblestone but only see grass/dirt/trees (no exposed gray stone), use 'dig_down' to excavate through dirt until gray stone is exposed or cobblestone is mined! "
-            "If pose_stall occurred on a ledge/pit/terrain or after digging down, use 'jump_forward' to climb out (or 'back_up' if blocked by a solid wall).\n"
+            "If trapped inside a deep mining pit/hole and you need to return to the surface (e.g. to hunt mobs or find trees), use 'staircase_out' to carve stairs upward and climb out! "
+            "If pose_stall occurred on a ledge/terrain, use 'jump_forward' to climb out (or 'back_up' if blocked by a solid wall).\n"
             if any(getattr(s, "is_ego_primitive", False) for s in self.subtask_catalog.values())
             else ""
         )
@@ -668,8 +669,8 @@ class StrategicSystem3Orchestrator:
             f"Always equip wooden_pickaxe before mining stone.\n"
             f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
             f"3. Respect PlanState failed attempts, DEPS failure explanations, and exhausted zones: if a zone is exhausted, instruct local S2 to relocate >=15m away before retrying that target.\n"
-            f"4. Set tactical_directive to a concise, action-canonical instruction for the single next physical action local S2 should execute AFTER those commands (e.g., 'Chop oak_log', 'Mine cobblestone', 'Hunt sheep', 'Explore for oak trees'). NEVER start a directive with 'Approach ...' when the goal is to mine, chop, or hunt.\n"
-            f"5. Check the GOAL against INVENTORY on every call. As soon as ALL required items in the GOAL are already in INVENTORY (and any requested equip is done), IMMEDIATELY set goal_complete=true with empty fallback_commands=[].\n"
+            f"4. Set tactical_directive to a concise, action-canonical instruction for the single next physical action local S2 should execute AFTER those commands (e.g., 'Chop oak_log', 'Mine cobblestone', 'Hunt sheep', 'Explore for oak trees'). NEVER start a directive with 'Approach ...' when the goal is to mine, chop, or hunt. If the agent needs a surface target (like sheep or trees) and is underground / surrounded by stone or dirt walls in the frame, direct it to climb out to the surface ('Climb out of pit via staircase_out to hunt sheep').\n"
+            f"5. Before setting goal_complete=true, verify EVERY SINGLE required item named in GOAL is present in INVENTORY (e.g. if GOAL asks for stone_pickaxe, stone_sword, AND furnace, do NOT set goal_complete=true until ALL THREE are in INVENTORY!). As soon as ALL required items are verified in INVENTORY (and any requested equip is done), IMMEDIATELY set goal_complete=true with empty fallback_commands=[].\n"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )

@@ -22,6 +22,7 @@ max_cam_deg = 12.0
 cam_ema_alpha = 0.20           # Light camera slew EMA smoothing (20% prev, 80% new; 0.0 = disabled)
 scan_explore = false
 ego_primitives = true
+include_dig_down = true        # Set false for Ablation A (-dig_down)
 auto_unstick_on_stall = true   # Subsumption reflex on pose_stall: jump_forward -> back_up -> turn_right
 reproject_3d = true
 use_sam2 = true
