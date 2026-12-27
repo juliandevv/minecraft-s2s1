@@ -276,6 +276,18 @@ class MotionPolicy(MinePolicy, PyTorchModelHubMixin):
         text_embeds = self.mineclip.encode_text(motion_list)
         return text_embeds.reshape(b, t, -1)
 
+    def forward(
+        self,
+        input: dict[str, Any],
+        state_in: list[torch.Tensor] | None = None,
+    ) -> tuple[dict[str, Any], list[torch.Tensor] | None]:
+        mineclip_embeds = self.encode_motion(input["motion"])
+        return self.forward_with_cached_embed(
+            image=input["image"],
+            mineclip_embed=mineclip_embeds,
+            state_in=state_in,
+        )
+
     def forward_with_cached_embed(
         self,
         image: torch.Tensor,
