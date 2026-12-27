@@ -964,21 +964,30 @@ def main() -> None:
                                 replan_wait_start_tick = tick
 
             # Transition from S3 Motion_policy phase -> OpenHA grounding (ROCKET-3) when motion_ticks elapse
-            if s3_motion_phase_end_tick >= 0 and tick >= s3_motion_phase_end_tick:
-                was_then_ground = s3_motion_then_ground
-                s3_motion_phase_end_tick = -1
-                s3_motion_then_ground = False
-                if was_then_ground:
-                    bridge.update_snapshot(
-                        tick,
-                        frame,
-                        cur_inv_summary,
-                        pose=cur_pose,
-                        craftable_text=_format_craftable(),
-                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
-                    )
-                    bridge.request_replan(tick, "motion_phase_done")
-                    print(f"[s3-motion @ tick {tick}] motion phase complete -> waking OpenHA grounding", flush=True)
+            # OR early when digging down clears >=4 dirt or hits >=1 cobblestone (avoids digging into deep caves)
+            if s3_motion_phase_end_tick >= 0:
+                dig_done = False
+                if "down" in (active_target_label or "").lower():
+                    dirt_gained = cur_inv_counts.get("dirt", 0) - subtask_start_inv.get("dirt", 0)
+                    cobble_gained = cur_inv_counts.get("cobblestone", 0) - subtask_start_inv.get("cobblestone", 0)
+                    if dirt_gained >= 4 or cobble_gained >= 1:
+                        dig_done = True
+                if tick >= s3_motion_phase_end_tick or dig_done:
+                    was_then_ground = s3_motion_then_ground
+                    s3_motion_phase_end_tick = -1
+                    s3_motion_then_ground = False
+                    if was_then_ground:
+                        bridge.update_snapshot(
+                            tick,
+                            frame,
+                            cur_inv_summary,
+                            pose=cur_pose,
+                            craftable_text=_format_craftable(),
+                            proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        )
+                        reason_done = "dig_exposed_stone" if dig_done else "motion_phase_done"
+                        bridge.request_replan(tick, reason_done)
+                        print(f"[s3-motion @ tick {tick}] {reason_done} -> waking OpenHA grounding", flush=True)
 
             # Consume any new System 2 decision (non-blocking; suppressed during active S3 motion phase)
             dec_item = bridge.consume_decision()

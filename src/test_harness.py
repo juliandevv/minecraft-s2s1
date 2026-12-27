@@ -1205,7 +1205,22 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         self.assertTrue(cfg["system2_local"]["no_approach"])
 
         # Semantic target-class guard rejects wrong-class groundings (e.g. cobblestone when wanting oak_log)
-        from local_s2 import grounding_matches_target_hint, parse_openha_grounding_with_label
+        from local_s2 import (
+            canonicalize_openha_grounding_instruction,
+            grounding_matches_target_hint,
+            parse_openha_grounding_with_label,
+        )
+
+        self.assertEqual(
+            canonicalize_openha_grounding_instruction(
+                "Turn around and explore away from the exhausted zone to find oak trees.", "oak_log"
+            ),
+            "Mine the oak log from the tree.",
+        )
+        self.assertEqual(
+            canonicalize_openha_grounding_instruction("Look down, dig through dirt to stone, and mine 3 cobblestone.", "stone"),
+            "Mine the stone block.",
+        )
 
         g_t, pt_c, lbl_c = parse_openha_grounding_with_label("Grounding: Mine cobblestone(517,867)")
         self.assertEqual((g_t, pt_c, lbl_c), ("mine", [867, 517], "cobblestone"))

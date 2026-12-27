@@ -613,6 +613,38 @@ _TARGET_FAMILIES: dict[str, tuple[str, ...]] = {
 }
 
 
+def canonicalize_openha_grounding_instruction(directive: str, target_hint: str = "") -> str:
+    """Keep OpenHA grounding prompts short and in-distribution with CraftJarvis training data.
+
+    S3 may emit multi-clause strategic directives (e.g. 'Turn around and explore away from
+    the exhausted zone to find oak logs'). When OpenHA runs in grounding mode (after any
+    Motion_policy search/dig phase), mapping verbose directives to clean CraftJarvis-style
+    imperatives prevents grounding degradation.
+    """
+    raw = (directive or "").strip()
+    hint = (target_hint or "").strip().lower()
+    low = f"{raw.lower()} {hint}"
+    needs_canon = (
+        len(raw) > 55
+        or any(w in raw.lower() for w in ("exhausted", "relocate", "turn around", "explore", "craft", "equip", "dig through"))
+    )
+    if not needs_canon and raw:
+        return raw
+    if any(k in hint for k in ("log", "wood", "tree", "trunk", "oak", "birch", "spruce")):
+        return "Mine the oak log from the tree."
+    if any(k in hint for k in ("stone", "cobble", "iron", "coal", "ore")):
+        return "Mine the stone block."
+    if any(k in hint for k in ("sheep", "cow", "pig", "mob")):
+        return f"Kill the {hint}." if hint in ("sheep", "cow", "pig") else "Kill the sheep."
+    if any(k in low for k in ("stone", "cobble")):
+        return "Mine the stone block."
+    if any(k in low for k in ("log", "wood", "tree", "oak", "birch")):
+        return "Mine the oak log from the tree."
+    if "sheep" in low:
+        return "Kill the sheep."
+    return raw or "Mine the oak log from the tree."
+
+
 def grounding_matches_target_hint(object_label: str, target_hint: str) -> bool:
     """Return False if OpenHA grounded an obviously wrong object class (e.g. cobblestone when S3 wants oak_log)."""
     obj = (object_label or "").strip().lower()
@@ -757,13 +789,12 @@ class OpenHALocalS2:
         with configurable ``temperature`` / ``top_p`` (CraftJarvis default:
         ``temperature=0.7, top_p=0.99, maximum_history_length=2``).
         """
-        instr = (directive or "Explore and gather resources.").strip()
-        if (
-            self.prompt_mode == "motion"
-            and target_hint
-            and target_hint.lower() not in instr.lower()
-        ):
-            instr = f"{instr} (target: {target_hint.strip()})"
+        if self.prompt_mode in ("grounding", "grounding_coa", "mix"):
+            instr = canonicalize_openha_grounding_instruction(directive, target_hint)
+        else:
+            instr = (directive or "Explore and gather resources.").strip()
+            if target_hint and target_hint.lower() not in instr.lower():
+                instr = f"{instr} (target: {target_hint.strip()})"
 
         if instr != self._last_instr:
             self._turn_history.clear()
