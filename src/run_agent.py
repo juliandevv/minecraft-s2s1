@@ -380,6 +380,8 @@ def main() -> None:
     parser.add_argument("--rich-s2", action="store_true", default=None, help="Send 3-frame temporal history + proprioception (pitch/yaw/y/disp) to S2")
     parser.add_argument("--reproject-3d", action="store_true", default=None, help="Re-project S2 2D target point via 3D pinhole ray onto live frame")
     parser.add_argument("--local-s2-url", type=str, default=None, help="Override local llama-server URL for 3-layer tactical S2")
+    parser.add_argument("--local-s2-temp", type=float, default=None, help="Override OpenHA local S2 sampling temperature")
+    parser.add_argument("--local-s2-history", type=int, default=None, help="Override OpenHA local S2 multi-turn history length")
     parser.add_argument(
         "--init-cmd",
         action="append",
@@ -453,10 +455,21 @@ def main() -> None:
                 model=str(local_s2_cfg.get("model", "openha-7b-Q4_K_M")),
                 frame_width=int(local_s2_cfg.get("frame_width", 384)),
                 frame_height=int(local_s2_cfg.get("frame_height", 216)),
-                n_frames=int(local_s2_cfg.get("n_frames", 2)),
+                n_frames=int(local_s2_cfg.get("n_frames", 1)),
                 max_tokens=int(local_s2_cfg.get("max_tokens", 24)),
                 timeout_sec=float(local_s2_cfg.get("timeout_sec", 10.0)),
                 motion_budget_ticks=int(local_s2_cfg.get("motion_budget_ticks", 40)),
+                temperature=(
+                    float(local_s2_cfg.get("temperature", 0.7))
+                    if args.local_s2_temp is None
+                    else args.local_s2_temp
+                ),
+                top_p=float(local_s2_cfg.get("top_p", 0.99)),
+                history_turns=(
+                    int(local_s2_cfg.get("history_turns", 0))
+                    if args.local_s2_history is None
+                    else args.local_s2_history
+                ),
             )
         else:
             # Exclude turn_left/turn_right from single-frame local S2 to prevent 20-tick turn oscillation;

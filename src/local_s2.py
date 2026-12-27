@@ -475,10 +475,13 @@ class OpenHALocalS2:
         model: str = "openha-7b-Q4_K_M",
         frame_width: int = 384,
         frame_height: int = 216,
-        n_frames: int = 2,
+        n_frames: int = 1,
         max_tokens: int = 24,
         timeout_sec: float = 10.0,
         motion_budget_ticks: int = 40,
+        temperature: float = 0.7,
+        top_p: float = 0.99,
+        history_turns: int = 0,
         system_prompt: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -489,8 +492,13 @@ class OpenHALocalS2:
         self.max_tokens = int(max_tokens)
         self.timeout_sec = float(timeout_sec)
         self.motion_budget_ticks = int(motion_budget_ticks)
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.history_turns = max(0, int(history_turns))
         self.stats = LocalS2Stats()
         self._system_prompt = (system_prompt or OPENHA_MOTION_SYSTEM_PROMPT).strip()
+        self._turn_history: list[tuple[str, str]] = []  # (b64_png, "Motion: ...")
+        self._last_instr: str = ""
 
     def health_check(self, timeout_sec: float = 2.0) -> bool:
         try:
@@ -515,40 +523,73 @@ class OpenHALocalS2:
     ) -> tuple[LocalS2Decision | None, dict[str, Any]]:
         """Run one OpenHA-7B motion prediction call via ``llama-server``.
 
-        Uses text-first ``user`` turn (``motion.txt`` + ``\\n`` + instruction + 1–2
-        ``384x216`` PNG frames) so ``llama-server --cache-reuse 256`` caches the
-        304-token system/instruction prefix (~145 ms 1-frame / ~220 ms 2-frame)
-        without greedy assistant-copying hysteresis.
+        Supports both single-turn 1–2 frame mode (``history_turns == 0``) and
+        official CraftJarvis OpenHA multi-turn history (``history_turns >= 1``:
+        ``user(prompt + img_0) -> assistant(Motion: ...) -> user(img_1) -> ...``)
+        with configurable ``temperature`` / ``top_p`` (CraftJarvis default:
+        ``temperature=0.7, top_p=0.99, maximum_history_length=2``).
         """
-        frames: list[np.ndarray] = []
-        if self.n_frames >= 2 and history_frames:
-            frames.extend(history_frames[-(self.n_frames - 1) :])
-        frames.append(frame_rgb)
-
         instr = (directive or "Explore and gather resources.").strip()
         if target_hint and target_hint.lower() not in instr.lower():
             instr = f"{instr} (target: {target_hint.strip()})"
 
-        prompt_text = f"{self._system_prompt}\n{instr}"
-        user_content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-        total_img_bytes = 0
-        for fr in frames:
-            png_bytes = _encode_png_exact(fr, width=self.frame_width, height=self.frame_height)
-            total_img_bytes += len(png_bytes)
-            b64 = base64.b64encode(png_bytes).decode("ascii")
-            user_content.append(
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
-            )
+        if instr != self._last_instr:
+            self._turn_history.clear()
+            self._last_instr = instr
 
-        payload = {
+        prompt_text = f"{self._system_prompt}\n{instr}"
+        cur_png = _encode_png_exact(frame_rgb, width=self.frame_width, height=self.frame_height)
+        cur_b64 = base64.b64encode(cur_png).decode("ascii")
+        total_img_bytes = len(cur_png)
+        messages: list[dict[str, Any]] = []
+
+        if self.history_turns > 0 and self._turn_history:
+            hist = self._turn_history[-self.history_turns :]
+            for idx, (h_b64, h_resp) in enumerate(hist):
+                u_content: list[dict[str, Any]] = []
+                if idx == 0:
+                    u_content.append({"type": "text", "text": prompt_text})
+                u_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{h_b64}"}}
+                )
+                messages.append({"role": "user", "content": u_content})
+                messages.append({"role": "assistant", "content": h_resp})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{cur_b64}"}}
+                    ],
+                }
+            )
+            n_frames_sent = len(hist) + 1
+        else:
+            frames: list[np.ndarray] = []
+            if self.n_frames >= 2 and history_frames:
+                frames.extend(history_frames[-(self.n_frames - 1) :])
+            user_content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+            for fr in frames:
+                png_bytes = _encode_png_exact(fr, width=self.frame_width, height=self.frame_height)
+                total_img_bytes += len(png_bytes)
+                b64 = base64.b64encode(png_bytes).decode("ascii")
+                user_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+                )
+            user_content.append(
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{cur_b64}"}}
+            )
+            messages.append({"role": "user", "content": user_content})
+            n_frames_sent = len(frames) + 1
+
+        payload: dict[str, Any] = {
             "model": self.model,
-            "temperature": 0.0,
+            "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "cache_prompt": True,
-            "messages": [
-                {"role": "user", "content": user_content},
-            ],
+            "messages": messages,
         }
+        if self.temperature > 0.0:
+            payload["top_p"] = self.top_p
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
@@ -575,6 +616,11 @@ class OpenHALocalS2:
             raw_motion, norm_motion = parse_openha_motion_response(content)
             subtask_id, interaction_type = infer_subtask_for_motion(norm_motion)
 
+            if self.history_turns > 0:
+                self._turn_history.append((cur_b64, f"Motion: {raw_motion}"))
+                if len(self._turn_history) > self.history_turns:
+                    self._turn_history = self._turn_history[-self.history_turns :]
+
             decision = LocalS2Decision(
                 observation=f"Motion: {raw_motion}",
                 prev_outcome="in_progress",
@@ -593,7 +639,7 @@ class OpenHALocalS2:
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "image_bytes": total_img_bytes,
-                "n_frames": len(frames),
+                "n_frames": n_frames_sent,
                 "motion": norm_motion,
                 "raw_output": content,
                 "needs_s3": False,
