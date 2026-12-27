@@ -420,6 +420,163 @@ Motion: motion action
 ## User Instruction"""
 
 _OPENHA_MOTION_RE = re.compile(r"Motion:\s*(.+?)(?=\n|$)", re.IGNORECASE)
+_OPENHA_GROUNDING_RE = re.compile(r"Grounding:\s*(.+?)(?=\n|$)", re.IGNORECASE)
+_OPENHA_POINT_RE = re.compile(r"\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)")
+
+OPENHA_GROUNDING_SYSTEM_PROMPT = """You are an AI agent performing tasks in Minecraft based on given instructions, action history, and visual observations (screenshots). Your goal is to take the next optimal action to complete the task. 
+
+# Action
+## You have the following actions.
+* Kill <|point_start|>(x,y)<|point_end|> # Kill the Minecraft mobs marked by the coordinate (x, y). Note: The target of Action Kill needs to appear in the current observation image.
+* Mine <|point_start|>(x,y)<|point_end|> # Destroy the Minecraft blocks marked by the coordinate (x, y). Note: The target of Action Mine needs to appear in the current observation image.
+* Approach <|point_start|>(x,y)<|point_end|> # Approach to the target object marked by the coordinate (x, y). Note: The target of Action Approach needs to appear in the current observation image.
+* Explore # Explore the environment. Note: The target of Action Explore should not appear in current observation image.
+* right click <|point_start|>(x,y)<|point_end|> # Use the right click button to interact with the object marked by the coordinate (x, y).
+* move_camera <|point_start|>(x,y)<|point_end|> # Move the cursor in the GUI to the location of the object identified by the coordinate (x, y).
+* no-op # Wait and do not interact with the world.
+
+If multiple actions are activated, use `, ` connect.
+
+## Continuously take action until the task is completed.
+Grounding: grounding actions 
+## User Instruction"""
+
+OPENHA_GROUNDING_COA_SYSTEM_PROMPT = """You are an AI agent performing tasks in Minecraft based on given instructions, history, and visual observations (screenshots). Your goal is to take the next optimal action to complete the task.
+## Action Space
+Your action space is hierarchical, including grounding-level and raw-action. You need to output a hierarchical action chain until the final raw-action is output. The action spaces at each level are as follows:
+
+### grounding actions
+
+* Kill <|object_ref_start|>mob<|object_ref_end|><|point_start|>(x,y)<|point_end|> # Kill the Minecraft mobs.
+* Mine <|object_ref_start|>block<|object_ref_end|><|point_start|>(x,y)<|point_end|> # Destroy the Minecraft blocks.
+* Approach <|object_ref_start|>object<|object_ref_end|><|point_start|>(x,y)<|point_end|> # approach to the target object.
+* right click <|point_start|>(x,y)<|point_end|> # use the right lick button to interact with the object.
+* move to <|point_start|>(x,y)<|point_end|> # Move the cursor in the GUI to the location of the object.
+* no-op 
+
+### raw actions
+
+* move('dx', 'dy') # Move the mouse position; dx and dy represent horizontal and vertical movement, respectively.
+* click('left' or 'right') # left click or right click the mouse
+    - left_click # Attack; 
+    - right_click # Place the item currently held or use the block the player is looking at. 
+* press(keys) # press the keyboard buttons
+    - 'w' # forward W key Move forward.
+    - 's' # Move backward.
+    - 'a' # Strafe left.
+    - 'd' # Strafe right.
+    - 'e' # Open or close inventory and the 2x2 crafting grid.
+    - 'space' # Jump.
+    - 'q' # Drop a single item from the stack of items the player is currently holding. 
+    - '1'-'9' # Switch active item to the one in a given hotbar cell.
+    - 'left.control' # Move fast in the current direction of motion.
+    - 'left.shift' # Move carefully in current direction of motion. 
+* no_op # wait and do not interact with the world
+If multiple actions are activated, use and connect.
+
+## Continuously take action until the task is completed. 
+Wrap your hierarchical action:
+Grounding: grounding actions 
+Action: raw actions
+## User Instruction"""
+
+OPENHA_MIX_SYSTEM_PROMPT = """You are an AI agent performing tasks in Minecraft based on given instructions, history, and visual observations (screenshots). Your goal is to take the next optimal action to complete the task.
+## Action Space
+You can choose different output action formats. For example, you may use a hierarchical format, which includes both a grounding-level action and a raw action; or a motion-level format along with a raw action. You can also choose to output only the raw action directly.
+The action spaces for each level are as follows:
+### grounding actions
+* Kill <|object_ref_start|>mob<|object_ref_end|><|point_start|>(x,y)<|point_end|> # Kill the Minecraft mobs.
+* Mine <|object_ref_start|>block<|object_ref_end|><|point_start|>(x,y)<|point_end|> # Destroy the Minecraft blocks.
+* Approach <|object_ref_start|>object<|object_ref_end|><|point_start|>(x,y)<|point_end|> # approach to the target object.
+* right click <|point_start|>(x,y)<|point_end|> # use the right lick button to interact with the object.
+* move to <|point_start|>(x,y)<|point_end|> # Move the cursor in the GUI to the location of the object.
+* no-op 
+###motion action 
+* move <direction> 
+* sprint 
+* sneak 
+* turn <direction> 
+* cursor move <direction> 
+* jump 
+* drop 
+* swap 
+* switch hotbar 
+* open inventory 
+* close inventory 
+* close gui 
+* attack / mine 
+* place / use 
+* operate gui 
+* choose
+### raw actions
+* move('dx', 'dy') # Move the mouse position; dx and dy represent horizontal and vertical movement, respectively.
+* click('left' or 'right')) # left click or right click the mouse
+    - left_click # Attack; In GUI, pick up the stack of items or place the stack of items in a GUI cell; when used as a double click (attack - no attack - attack sequence), collect all items of the same kind present in inventory as a single stack.
+    - right_click # Place the item currently held or use the block the player is looking at. In GUI, pick up the stack of items or place a single item from a stack held by mouse.
+* press(keys) # press the keyboard buttons
+    - 'w' # forward W key Move forward.
+    - 's' # Move backward.
+    - 'a' # Strafe left.
+    - 'd' # Strafe right.
+    - 'e' # Open or close inventory and the 2x2 crafting grid.
+    - 'space' # Jump.
+    - 'q' # Drop a single item from the stack of items the player is currently holding. If the player presses ctrl-Q then it drops the entire stack. In the GUI, the same thing happens except to the item the mouse is hovering over.
+       - '1'-'9' # Switch active item to the one in a given hotbar cell.
+    - 'left.control' # Move fast in the current direction of motion.
+    - 'left.shift' # Move carefully in current direction of motion. In the GUI it acts as a modifier key: when used with attack it moves item from/to the inventory to/from the hotbar, and when used with craft it crafts the maximum number of items possible instead of just 1.
+* no_op # wait and do not interact with the world
+If multiple actions are activated, use and connect.
+## Continuously take action until the task is completed. 
+Wrap your hierarchical action inside Skill: skill actions 
+Grounding: grounding actions 
+Motion: motion actions 
+Action: raw actions
+## User Instruction"""
+
+OPENHA_PROMPT_BY_MODE = {
+    "motion": OPENHA_MOTION_SYSTEM_PROMPT,
+    "grounding": OPENHA_GROUNDING_SYSTEM_PROMPT,
+    "grounding_coa": OPENHA_GROUNDING_COA_SYSTEM_PROMPT,
+    "mix": OPENHA_MIX_SYSTEM_PROMPT,
+}
+
+
+def parse_openha_grounding_response(
+    content: str,
+    *,
+    no_approach: bool = True,
+    default_interaction: str = "mine",
+) -> tuple[str, list[int] | None]:
+    """Parse OpenHA ``Grounding: ... (x,y)`` into ``(interaction_type, point_yx)``.
+
+    Applies CraftJarvis ``grounding_no_approach`` when ``no_approach=True`` so
+    ``Approach`` remaps to ``default_interaction`` (``mine`` or ``hunt``).
+    """
+    gm = _OPENHA_GROUNDING_RE.search(content or "")
+    if not gm:
+        return "none", None
+    body = gm.group(1).strip()
+    low = body.lower()
+    if low.startswith("mine"):
+        g_type = "mine"
+    elif low.startswith("kill") or low.startswith("hunt"):
+        g_type = "hunt"
+    elif low.startswith("approach"):
+        g_type = default_interaction if no_approach else "approach"
+    elif low.startswith("right click") or low.startswith("use") or low.startswith("interact"):
+        g_type = "interact"
+    elif low.startswith("explore"):
+        g_type = "explore"
+    else:
+        g_type = "none"
+
+    pts = _OPENHA_POINT_RE.findall(body)
+    point_yx: list[int] | None = None
+    if pts:
+        x = int(round(sum(float(p[0]) for p in pts) / len(pts)))
+        y = int(round(sum(float(p[1]) for p in pts) / len(pts)))
+        point_yx = [max(0, min(1000, y)), max(0, min(1000, x))]
+    return g_type, point_yx
 
 
 def _encode_png_exact(frame_rgb: np.ndarray, width: int = 384, height: int = 216) -> bytes:
@@ -482,6 +639,8 @@ class OpenHALocalS2:
         temperature: float = 0.7,
         top_p: float = 0.99,
         history_turns: int = 0,
+        prompt_mode: str = "motion",
+        no_approach: bool = True,
         system_prompt: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -495,8 +654,11 @@ class OpenHALocalS2:
         self.temperature = float(temperature)
         self.top_p = float(top_p)
         self.history_turns = max(0, int(history_turns))
+        self.prompt_mode = str(prompt_mode or "motion").strip().lower()
+        self.no_approach = bool(no_approach)
         self.stats = LocalS2Stats()
-        self._system_prompt = (system_prompt or OPENHA_MOTION_SYSTEM_PROMPT).strip()
+        default_sp = OPENHA_PROMPT_BY_MODE.get(self.prompt_mode, OPENHA_MOTION_SYSTEM_PROMPT)
+        self._system_prompt = (system_prompt or default_sp).strip()
         self._turn_history: list[tuple[str, str]] = []  # (b64_png, "Motion: ...")
         self._last_instr: str = ""
 
@@ -530,7 +692,11 @@ class OpenHALocalS2:
         ``temperature=0.7, top_p=0.99, maximum_history_length=2``).
         """
         instr = (directive or "Explore and gather resources.").strip()
-        if target_hint and target_hint.lower() not in instr.lower():
+        if (
+            self.prompt_mode == "motion"
+            and target_hint
+            and target_hint.lower() not in instr.lower()
+        ):
             instr = f"{instr} (target: {target_hint.strip()})"
 
         if instr != self._last_instr:
@@ -614,20 +780,45 @@ class OpenHALocalS2:
 
             content = (raw_resp["choices"][0]["message"]["content"] or "").strip()
             raw_motion, norm_motion = parse_openha_motion_response(content)
-            subtask_id, interaction_type = infer_subtask_for_motion(norm_motion)
+            low_instr = instr.lower()
+            default_int = (
+                "hunt"
+                if any(w in low_instr for w in ("kill", "hunt", "sheep", "cow", "pig", "mob", "zombie"))
+                else "mine"
+            )
+            g_type, point_yx = parse_openha_grounding_response(
+                content,
+                no_approach=self.no_approach,
+                default_interaction=default_int,
+            )
+
+            if self.prompt_mode in ("grounding", "grounding_coa", "mix") and g_type in ("mine", "hunt", "approach", "interact") and point_yx is not None:
+                subtask_id = (
+                    "acquire_resource"
+                    if g_type == "mine"
+                    else ("hunt_target" if g_type == "hunt" else ("place_block" if g_type == "interact" else "approach_target"))
+                )
+                interaction_type = g_type
+                obs_text = f"Grounding: {g_type} {point_yx}"
+                target_lbl = target_hint or g_type
+            else:
+                subtask_id, interaction_type = infer_subtask_for_motion(norm_motion)
+                point_yx = None
+                obs_text = f"Motion: {raw_motion}"
+                target_lbl = norm_motion
 
             if self.history_turns > 0:
-                self._turn_history.append((cur_b64, f"Motion: {raw_motion}"))
+                self._turn_history.append((cur_b64, content))
                 if len(self._turn_history) > self.history_turns:
                     self._turn_history = self._turn_history[-self.history_turns :]
 
             decision = LocalS2Decision(
-                observation=f"Motion: {raw_motion}",
+                observation=obs_text,
                 prev_outcome="in_progress",
                 subtask_id=subtask_id,
                 interaction_type=interaction_type,
-                target_label=norm_motion,
-                target_point_yx=None,
+                target_label=target_lbl,
+                target_point_yx=point_yx,
                 target_bbox_yxyx=None,
                 fallback_command=None,
                 max_ticks=self.motion_budget_ticks,
@@ -641,6 +832,8 @@ class OpenHALocalS2:
                 "image_bytes": total_img_bytes,
                 "n_frames": n_frames_sent,
                 "motion": norm_motion,
+                "grounding_type": g_type,
+                "point_yx": point_yx,
                 "raw_output": content,
                 "needs_s3": False,
             }

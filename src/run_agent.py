@@ -29,6 +29,7 @@ import torch
 import urllib3.util.connection as urllib3_cn
 
 from adapters import MineStudioAdapter
+from agents.dual_s1_agent import DualS1Agent
 from agents.motion_agent import MotionAgent
 from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
@@ -340,13 +341,32 @@ def build_agent(
         )
         return "motion_policy", agent
 
+    if backend == "dual_s1":
+        agent = DualS1Agent(
+            rocket_repo_id=str(s1_cfg.get("repo_id", "CraftJarvis/ROCKET-3-1.5x")),
+            rocket_filename=str(s1_cfg.get("filename", "rocket3.ckpt")),
+            motion_repo_id=str(s1_cfg.get("motion_repo_id", "CraftJarvis/Minecraft-Motion_policy-2509")),
+            checkpoint_path=ckpt_override,
+            device="cuda",
+            dtype=dtype,
+            deterministic=det,
+            reset_memory_on_goal=reset_mem,
+            rocket_obs_size=(obs_size[0], obs_size[1]),
+            use_sam2=bool(s1_cfg.get("use_sam2", True)),
+            cache_goal_encoding=cache_goal_encoding,
+            temperature=temp,
+            top_p=top_p,
+            explore_motion=str(s1_cfg.get("explore_motion", "move forward,jump")),
+        )
+        return "dual_s1", agent
+
     raise ValueError(f"Unsupported backend: {backend}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Portable HiSTEVE Harness + ROCKET-3 / STEVE-1 runner")
     parser.add_argument("--config", type=Path, default=Path("configs/rocket3.toml"))
-    parser.add_argument("--backend", type=str, default=None, choices=["rocket3", "steve1", "motion_policy"])
+    parser.add_argument("--backend", type=str, default=None, choices=["rocket3", "steve1", "motion_policy", "dual_s1"])
     parser.add_argument("--checkpoint", type=str, default=None, help="Optional local checkpoint override")
     parser.add_argument(
         "--goal",
@@ -449,7 +469,8 @@ def main() -> None:
     if three_layer:
         local_url = args.local_s2_url or str(local_s2_cfg.get("base_url", "http://127.0.0.1:8080"))
         local_mode = str(local_s2_cfg.get("mode", "tactical_json")).strip().lower()
-        if local_mode == "openha_motion":
+        if local_mode.startswith("openha_"):
+            openha_prompt_mode = local_mode.removeprefix("openha_")
             local_s2 = OpenHALocalS2(
                 base_url=local_url,
                 model=str(local_s2_cfg.get("model", "openha-7b-Q4_K_M")),
@@ -470,6 +491,8 @@ def main() -> None:
                     if args.local_s2_history is None
                     else args.local_s2_history
                 ),
+                prompt_mode=openha_prompt_mode,
+                no_approach=bool(local_s2_cfg.get("no_approach", True)),
             )
         else:
             # Exclude turn_left/turn_right from single-frame local S2 to prevent 20-tick turn oscillation;
@@ -1023,16 +1046,17 @@ def main() -> None:
                         "box": list(eff_box) if eff_box else None,
                         "mask_pct": mask_pct,
                         "reproj_3d": reproj_used,
+                        "s1_active": getattr(agent, "active_backend", backend_name),
                     })
                 print(
-                    f"[switch @ tick {tick}] {active_subtask_id} (int={active_interaction}, target={active_target_label!r}, has_mask={has_mask}, mask_area={mask_pct}%, reproj3d={reproj_used})",
+                    f"[switch @ tick {tick}] {active_subtask_id} (s1={getattr(agent, 'active_backend', backend_name)}, int={active_interaction}, target={active_target_label!r}, has_mask={has_mask}, mask_area={mask_pct}%, reproj3d={reproj_used})",
                     flush=True,
                 )
 
             # System 1 forward pass + environment step via EnvAdapter
             t_s1_0 = time.perf_counter()
             active_spec = get_subtask(active_subtask_id)
-            profile = "building" if backend_name == "motion_policy" else active_spec.action_mask_profile
+            profile = "building" if backend_name in ("motion_policy", "dual_s1") else active_spec.action_mask_profile
             if waiting_for_handoff_replan and pause_on_replan and (tick - replan_wait_start_tick) < 90:
                 policy_ctx = PolicyContext()
                 paused_ticks += 1
@@ -1130,6 +1154,7 @@ def main() -> None:
                         "pred_pt": [round(policy_ctx.target_point[0], 3), round(policy_ctx.target_point[1], 3)]
                         if policy_ctx.target_point is not None
                         else None,
+                        "s1_active": getattr(agent, "active_backend", backend_name),
                     })
 
             # Update StateDetector (skip while paused waiting for S2 so hold-still never causes false handoffs)

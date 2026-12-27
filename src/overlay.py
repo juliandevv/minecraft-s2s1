@@ -90,22 +90,29 @@ def draw_hud(
         py = int(round(max(0.0, min(1.0, float(pred_pt[1]))) * h))
         draw.ellipse([(px - 5, py - 5), (px + 5, py + 5)], fill=(80, 255, 110, 210), outline=(10, 40, 15, 230), width=1)
 
-    # Top bar: S1 skill/subtask, tick/time, Hz, V/VIS (or SSIM), inventory
-    top_h = 44
-    draw.rectangle([(0, 0), (w, top_h)], fill=(12, 16, 24, 195))
+    # Top bar: S1 active controller badge, subtask, tick/time, Hz, V/VIS, inventory
+    top_h = 60
+    draw.rectangle([(0, 0), (w, top_h)], fill=(12, 16, 24, 200))
 
     sec = tick / max(1.0, fps)
     hz = state.get("hz")
     hz_str = f"{hz:.1f}Hz" if isinstance(hz, (int, float)) else "--Hz"
     inv = state.get("inv", "empty")
+    s1_active = str(state.get("s1_active") or state.get("backend") or "s1").upper()
+    if s1_active == "ROCKET":
+        s1_badge, s1_col = "S1:ROCKET-3", (0, 175, 220, 235)
+    elif s1_active == "MOTION":
+        s1_badge, s1_col = "S1:MOTION", (195, 70, 210, 235)
+    else:
+        s1_badge, s1_col = f"S1:{s1_active[:8]}", (70, 130, 190, 235)
 
     backend = state.get("backend")
-    if backend == "rocket3" or state.get("subtask"):
+    if backend in ("rocket3", "dual_s1", "motion_policy") or state.get("subtask"):
         sub = state.get("subtask", "?")
         inter = state.get("interaction", "")
         tgt = state.get("target", "")
         mpct = state.get("mask_pct")
-        mpct_str = f" {mpct:.1f}%" if isinstance(mpct, (int, float)) else ""
+        mpct_str = f" {mpct:.1f}%" if isinstance(mpct, (int, float)) and mpct > 0 else ""
         v_val = state.get("v")
         v_str = f"V:{v_val:+.2f}" if isinstance(v_val, (int, float)) else "V:--"
         vis_str = f"VIS:{vis_val:.2f}" if isinstance(vis_val, (int, float)) else "VIS:--"
@@ -117,8 +124,32 @@ def draw_hud(
         ssim_str = f"SSIM:{ssim_val:.3f}" if isinstance(ssim_val, (int, float)) else "SSIM:--"
         line1 = f"T:{tick:04d} ({sec:5.1f}s) | S1: \"{skill}\" | {hz_str} | {ssim_str}"
 
-    draw.text((8, 4), line1[:88], fill=(240, 246, 255, 255), font=font_md)
-    draw.text((8, 23), f"INV: {inv[:78]}", fill=(180, 230, 190, 255), font=font_sm)
+    draw.text((8, 4), line1[:74], fill=(240, 246, 255, 255), font=font_md)
+    # Active S1 controller pill on top-right
+    sb_w = max(86, 7 * len(s1_badge) + 12)
+    draw.rectangle([(w - sb_w - 6, 3), (w - 6, 20)], fill=s1_col)
+    draw.text((w - sb_w, 5), s1_badge, fill=(255, 255, 255, 255), font=font_sm)
+
+    draw.text((8, 22), f"INV: {inv[:78]}", fill=(180, 230, 190, 255), font=font_sm)
+
+    # Tech-tree milestone strip (Wood -> Planks -> Table -> WoodPick -> Cobble -> StonePick)
+    inv_low = str(inv).lower()
+    milestones = [
+        ("LOG", any(k in inv_low for k in ("_log", "planks", "stick", "wooden_pickaxe", "stone_pickaxe"))),
+        ("PLANKS", any(k in inv_low for k in ("planks", "crafting_table", "wooden_pickaxe", "stone_pickaxe"))),
+        ("TABLE", any(k in inv_low for k in ("crafting_table", "wooden_pickaxe", "stone_pickaxe"))),
+        ("WOOD_PICK", any(k in inv_low for k in ("wooden_pickaxe", "stone_pickaxe"))),
+        ("COBBLE", any(k in inv_low for k in ("cobblestone", "stone_pickaxe"))),
+        ("STONE_PICK", "stone_pickaxe" in inv_low),
+    ]
+    mx = 8
+    for label, done in milestones:
+        pw = 7 * len(label) + 10
+        pcol = (40, 165, 85, 230) if done else (45, 52, 66, 200)
+        tcol = (255, 255, 255, 255) if done else (150, 160, 175, 230)
+        draw.rectangle([(mx, 40), (mx + pw, 56)], fill=pcol)
+        draw.text((mx + 5, 42), label, fill=tcol, font=font_sm)
+        mx += pw + 5
 
     handoff_reason = state.get("last_handoff_reason")
     is_handoff = (tick - state.get("last_handoff_tick", -9999)) <= 35 and handoff_reason
@@ -144,7 +175,7 @@ def draw_hud(
         for idx, line in enumerate(goal_lines):
             draw.text((18, box_y + 7 + idx * 16), line, fill=(245, 250, 255, 255), font=font_sm)
 
-    # Bottom bar: latest System 2 status, latency, tool, and observation
+    # Bottom bar: System 3 (Tech-Tree Strategic) + System 2 (OpenHA-7B Tactical)
     obs_text = state.get("s2_obs", "(waiting for first System 2 call...)")
     s2_status = state.get("s2_status", "--")
     s2_lat = state.get("s2_lat_ms")
@@ -153,10 +184,19 @@ def draw_hud(
     s2_age = f"@{s2_tick}" if s2_tick is not None else ""
     s2_err = state.get("s2_err")
     s2_fb = state.get("s2_fb")
+    s3_dir = state.get("s3_directive")
+    s3_tick = state.get("s3_tick")
 
-    wrapped = textwrap.wrap(obs_text, width=max(40, (w - 16) // 7))[:2]
-    bot_h = 22 + 16 * max(1, len(wrapped))
-    draw.rectangle([(0, h - bot_h), (w, h)], fill=(12, 16, 24, 195))
+    wrapped = textwrap.wrap(obs_text.replace("\n", " | "), width=max(44, (w - 16) // 7))[:2]
+    has_s3 = bool(s3_dir)
+    bot_h = (18 if has_s3 else 0) + 22 + 15 * max(1, len(wrapped))
+    draw.rectangle([(0, h - bot_h), (w, h)], fill=(12, 16, 24, 200))
+
+    y_cur = h - bot_h + 4
+    if has_s3:
+        s3_line = f"S3 @{s3_tick}: {s3_dir}"
+        draw.text((8, y_cur), s3_line[:88], fill=(130, 215, 255, 255), font=font_sm)
+        y_cur += 16
 
     header = f"S2 {s2_age} [{s2_status}] {s2_lat_str}"
     if s2_fb:
@@ -164,10 +204,11 @@ def draw_hud(
     if s2_err:
         header += f" | ERR: {s2_err[:36]}"
     header_color = (255, 195, 100, 255) if not s2_err else (255, 110, 110, 255)
-    draw.text((8, h - bot_h + 4), header, fill=header_color, font=font_sm)
+    draw.text((8, y_cur), header[:88], fill=header_color, font=font_sm)
+    y_cur += 16
 
     for idx, line in enumerate(wrapped):
-        draw.text((8, h - bot_h + 20 + idx * 15), line, fill=(230, 235, 245, 255), font=font_sm)
+        draw.text((8, y_cur + idx * 15), line, fill=(230, 235, 245, 255), font=font_sm)
 
     out = Image.alpha_composite(img, overlay).convert("RGB")
     return np.asarray(out, dtype=np.uint8)
@@ -193,6 +234,9 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
     state: dict[str, Any] = {
         "goal": None,
         "backend": None,
+        "s1_active": None,
+        "s3_directive": None,
+        "s3_tick": None,
         "skill": "chop trees",
         "subtask": None,
         "interaction": "",
@@ -241,6 +285,8 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                     state["v"] = evt.get("v", state["v"])
                     state["vis"] = evt.get("vis", state["vis"])
                     state["pred_pt"] = evt.get("pred_pt", state["pred_pt"])
+                    if evt.get("s1_active"):
+                        state["s1_active"] = evt["s1_active"]
                 elif etype == "switch":
                     state["last_switch_tick"] = int(evt.get("tick", tick))
                     state["subtask"] = evt.get("subtask", state["subtask"])
@@ -249,6 +295,15 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                     state["mask_pct"] = evt.get("mask_pct", state["mask_pct"])
                     state["s2_pt"] = evt.get("pt")
                     state["s2_box"] = evt.get("box")
+                    if evt.get("s1_active"):
+                        state["s1_active"] = evt["s1_active"]
+                elif etype == "s3_call":
+                    state["s3_tick"] = int(evt.get("tick", tick))
+                    d3 = evt.get("decision") or {}
+                    if d3.get("tactical_directive"):
+                        state["s3_directive"] = d3["tactical_directive"]
+                    if d3.get("fallback_commands"):
+                        state["s2_fb"] = ", ".join(str(c) for c in d3["fallback_commands"])
                 elif etype == "handoff_trigger":
                     state["last_handoff_tick"] = int(evt.get("tick", tick))
                     state["last_handoff_reason"] = evt.get("reason")
@@ -268,6 +323,12 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                             state["subtask"] = dec["subtask_id"]
                         state["s2_fb"] = dec.get("fallback_command")
                         state["s2_err"] = None
+                    elif evt.get("raw_output"):
+                        state["s2_obs"] = str(evt.get("raw_output"))
+                        state["s2_status"] = str(evt.get("grounding_type") or evt.get("motion") or "ok")
+                        state["s2_err"] = None
+                        if evt.get("point_yx"):
+                            state["s2_pt"] = evt.get("point_yx")
                     elif evt.get("error"):
                         state["s2_err"] = str(evt.get("error"))
                         state["s2_status"] = "error"

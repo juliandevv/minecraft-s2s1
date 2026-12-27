@@ -1128,6 +1128,82 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         s2 = OpenHALocalS2(base_url=cfg["system2_local"]["base_url"])
         self.assertIn("place / use", s2._system_prompt)
 
+    def test_openha_grounding_coa_and_dual_s1(self) -> None:
+        from agents.dual_s1_agent import DualS1Agent
+        from local_s2 import parse_openha_grounding_response
+
+        # Grounding parser with CraftJarvis no_approach remapping
+        g_type, pt = parse_openha_grounding_response(
+            "Grounding: Approach oak log(611,419) \nAction: move(0, 0) and press(w)",
+            no_approach=True,
+            default_interaction="mine",
+        )
+        self.assertEqual(g_type, "mine")
+        self.assertEqual(pt, [419, 611])  # (x, y) -> [y, x]
+
+        g_type2, pt2 = parse_openha_grounding_response(
+            "Grounding: Approach sheep(300,500)",
+            no_approach=True,
+            default_interaction="hunt",
+        )
+        self.assertEqual(g_type2, "hunt")
+        self.assertEqual(pt2, [500, 300])
+
+        g_exp, pt_exp = parse_openha_grounding_response("Grounding: Explore", no_approach=True)
+        self.assertEqual(g_exp, "explore")
+        self.assertIsNone(pt_exp)
+
+        # DualS1Agent routes grounded goals -> rocket and ungrounded/no_op -> motion
+        class _FakeSubAgent:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.goals: list[GoalSpec] = []
+                self.has_target_mask = tag == "rocket"
+                self.last_mask_area_frac = 0.05 if tag == "rocket" else 0.0
+
+            def reset(self) -> None:
+                self.goals.clear()
+
+            def set_goal(self, goal: GoalSpec) -> None:
+                self.goals.append(goal)
+
+            def act(self, obs: object):
+                return {"tag": np.array([1 if self.tag == "rocket" else 0])}, PolicyContext(value=0.5, visibility=0.8)
+
+        fake_r = _FakeSubAgent("rocket")
+        fake_m = _FakeSubAgent("motion")
+        dual = DualS1Agent(rocket_agent=fake_r, motion_agent=fake_m, explore_motion="move forward,jump")
+
+        # Grounded Mine -> ROCKET-3
+        dual.set_goal(GoalSpec(skill_id="acquire_resource", instruction="Mine", interaction_type="mine", target_point_yx=(419, 611)))
+        self.assertEqual(dual.active_backend, "rocket")
+        self.assertTrue(dual.has_target_mask)
+        act_r, _ = dual.act({})
+        self.assertEqual(int(act_r["tag"][0]), 1)
+
+        # Ungrounded no_op -> Motion_policy with explore_motion fallback
+        dual.set_goal(GoalSpec(skill_id="explore_for", instruction="Motion: no_op", interaction_type="approach", target_point_yx=None))
+        self.assertEqual(dual.active_backend, "motion")
+        self.assertFalse(dual.has_target_mask)
+        self.assertEqual(fake_m.goals[-1].metadata["motion"], "move forward,jump")
+        act_m, _ = dual.act({})
+        self.assertEqual(int(act_m["tag"][0]), 0)
+        self.assertEqual(dual.backend_ticks, {"rocket": 1, "motion": 1})
+
+        # Verify openha_dual_s1.toml loads cleanly
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib  # type: ignore[no-redef]
+        cfg_path = SRC_DIR.parent / "configs" / "openha_dual_s1.toml"
+        with cfg_path.open("rb") as f:
+            cfg = tomllib.load(f)
+        self.assertEqual(cfg["system1"]["backend"], "dual_s1")
+        self.assertTrue(cfg["system1"]["use_sam2"])
+        self.assertFalse(cfg["system1"]["ego_primitives"])
+        self.assertEqual(cfg["system2_local"]["mode"], "openha_grounding_coa")
+        self.assertTrue(cfg["system2_local"]["no_approach"])
+
 
 if __name__ == "__main__":
     unittest.main()
