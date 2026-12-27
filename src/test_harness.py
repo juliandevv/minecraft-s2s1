@@ -1109,7 +1109,10 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         self.assertEqual(infer_subtask_for_motion("turn left,move forward"), ("explore_for", "approach"))
 
         # Verify zero-shortcut config loads cleanly
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib  # type: ignore[no-redef]
         cfg_path = SRC_DIR.parent / "configs" / "openha_motion.toml"
         with cfg_path.open("rb") as f:
             cfg = tomllib.load(f)
