@@ -54,7 +54,7 @@ enabled = true
 mode = "openha_grounding_coa"
 base_url = "http://127.0.0.1:11000"
 model = "openha-7b-Q4_K_M"
-poll_interval_sec = 3.5            # Safety-net poll (~75-80 ticks) so ROCKET-3 finishes 60-tick log breaks uninterrupted; detector wakes early on vis/stall
+poll_interval_sec = 6.0            # Fallback poll (> budget_expired=100t) so poll never double-fires with budget_expired
 n_frames = 1
 history_turns = 0
 temperature = 0.7
@@ -63,7 +63,7 @@ no_approach = true                 # CraftJarvis grounding_no_approach: remap Ap
 frame_width = 384
 frame_height = 216
 max_tokens = 64
-motion_budget_ticks = 90
+motion_budget_ticks = 100
 timeout_sec = 10.0
 
 [detector]
