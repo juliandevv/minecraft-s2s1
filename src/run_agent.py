@@ -1019,7 +1019,7 @@ def main() -> None:
             # System 1 forward pass + environment step via EnvAdapter
             t_s1_0 = time.perf_counter()
             active_spec = get_subtask(active_subtask_id)
-            profile = active_spec.action_mask_profile
+            profile = "building" if backend_name == "motion_policy" else active_spec.action_mask_profile
             if waiting_for_handoff_replan and pause_on_replan and (tick - replan_wait_start_tick) < 90:
                 policy_ctx = PolicyContext()
                 paused_ticks += 1
