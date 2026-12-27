@@ -871,7 +871,21 @@ def main() -> None:
                     # execute it natively on Motion_policy first, then hand off to OpenHA grounding -> ROCKET-3.
                     s3_mode = str(getattr(s3_dec, "s2_mode", "grounding") or "grounding").strip().lower()
                     s3_motion_cmd = str(getattr(s3_dec, "motion_command", "") or "").strip()
-                    s3_motion_t = max(20, min(200, int(getattr(s3_dec, "motion_ticks", 60) or 60)))
+                    s3_motion_t = max(20, min(240, int(getattr(s3_dec, "motion_ticks", 60) or 60)))
+                    if any_tool_ok and (
+                        "craft" in (s3_dec.tactical_directive or "").lower()
+                        or (s3_mode in ("motion", "motion_then_ground") and not s3_motion_cmd)
+                    ):
+                        # S3 just finished a craft+equip batch without specifying the next motor phase; wake S3 immediately on updated inventory
+                        bridge.update_snapshot(
+                            tick,
+                            frame,
+                            cur_inv_summary,
+                            pose=cur_pose,
+                            craftable_text=_format_craftable(),
+                            proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        )
+                        bridge.request_s3_replan(tick, "post_craft_transition")
                     if (
                         backend_name in ("dual_s1", "motion_policy")
                         and s3_mode in ("motion", "motion_then_ground")

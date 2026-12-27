@@ -581,8 +581,8 @@ class StrategicSystem3Decision(BaseModel):
     motion_ticks: int = Field(
         default=60,
         ge=20,
-        le=200,
-        description="Duration in ticks (20 ticks = 1s) for the Motion_policy phase before handing off to grounding.",
+        le=240,
+        description="Duration in ticks (20 ticks = 1s) for the Motion_policy phase before handing off to grounding (use 180-200 for digging down through forest dirt to stone).",
     )
     fallback_commands: list[str] = Field(
         default_factory=list,
@@ -700,7 +700,7 @@ class StrategicSystem3Orchestrator:
             f"5. Choose s2_mode carefully to coordinate Dual-S1 (ROCKET-3 for visible targets vs Motion_policy for egocentric motion/search/digging):\n"
             f"   - If the desired target (tree trunk/oak_log, gray stone/cobblestone, sheep) IS clearly visible in the frame: set s2_mode='grounding', motion_command=''.\n"
             f"   - If the desired target is NOT visible in the frame (e.g. facing bare rock when you need wood logs, or facing a wall): set s2_mode='motion_then_ground', motion_command='turn right' (or 'turn left' or 'move forward,jump'), motion_ticks=45, and tactical_directive='Mine the oak log from the tree.' (or target).\n"
-            f"   - CRITICAL FOR STONE IN FOREST/GRASS: When you have a pickaxe (or are crafting+equipping wooden_pickaxe in this turn's fallback_commands) and need stone/cobblestone, if NO gray stone is visibly exposed in the frame, remember stone is 2-4 blocks UNDERNEATH the grass/dirt! Set s2_mode='motion_then_ground', motion_command='turn down,attack/mine', motion_ticks=120, tactical_directive='Mine the stone block.', target_hint='stone'. If you already dug some dirt and still don't see gray stone, emit another s2_mode='motion_then_ground' with motion_command='turn down,attack/mine', motion_ticks=120!\n"
+            f"   - CRITICAL FOR STONE IN FOREST/GRASS: When you have a pickaxe (or are crafting+equipping wooden_pickaxe in this turn's fallback_commands) and need stone/cobblestone, if NO gray stone is visibly exposed in the frame, remember stone is 4-5 blocks UNDERNEATH the grass/dirt! Set s2_mode='motion_then_ground', motion_command='turn down,attack/mine', motion_ticks=180, tactical_directive='Mine the stone block.', target_hint='stone'. If you already dug some dirt and still don't see gray stone, emit another s2_mode='motion_then_ground' with motion_command='turn down,attack/mine', motion_ticks=180!\n"
             f"   - If trapped in a pit/hole and needing a surface target (trees/sheep): set s2_mode='motion_then_ground', motion_command='turn up,move forward,jump', motion_ticks=60.\n"
             f"6. Before setting goal_complete=true, verify EVERY SINGLE required item named in GOAL is present in INVENTORY (e.g. if GOAL asks for stone_pickaxe, stone_sword, AND furnace, do NOT set goal_complete=true until ALL THREE are in INVENTORY!). As soon as ALL required items are verified in INVENTORY (and any requested equip is done), IMMEDIATELY set goal_complete=true with empty fallback_commands=[].\n"
             f"{tool_section}"
