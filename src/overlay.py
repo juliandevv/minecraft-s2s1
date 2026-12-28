@@ -301,18 +301,27 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                 elif etype == "s3_call":
                     state["s3_tick"] = int(evt.get("tick", tick))
                     d3 = evt.get("decision") or {}
-                    if d3.get("tactical_directive"):
-                        state["s3_directive"] = d3["tactical_directive"]
-                    s3m = d3.get("s2_mode") or ""
-                    mc = d3.get("motion_command") or ""
-                    if s3m == "motion_then_ground" and mc:
-                        state["s3_mode_tag"] = f" [M->G:{mc}]"
-                    elif s3m == "motion" and mc:
-                        state["s3_mode_tag"] = f" [MOTION:{mc}]"
-                    elif s3m:
-                        state["s3_mode_tag"] = f" [{s3m.upper()}]"
+                    psteps = d3.get("plan_steps") or []
+                    if psteps:
+                        chunk_parts = []
+                        for st in psteps[:3]:
+                            m_tag = "M" if st.get("mode") == "motion" else "G"
+                            chunk_parts.append(f"{m_tag}:{st.get('command', '')}({st.get('ticks', '')}t)")
+                        state["s3_directive"] = " -> ".join(chunk_parts)
+                        state["s3_mode_tag"] = f" [CHUNK:{len(psteps)}]"
                     else:
-                        state["s3_mode_tag"] = ""
+                        if d3.get("tactical_directive"):
+                            state["s3_directive"] = d3["tactical_directive"]
+                        s3m = d3.get("s2_mode") or ""
+                        mc = d3.get("motion_command") or ""
+                        if s3m == "motion_then_ground" and mc:
+                            state["s3_mode_tag"] = f" [M->G:{mc}]"
+                        elif s3m == "motion" and mc:
+                            state["s3_mode_tag"] = f" [MOTION:{mc}]"
+                        elif s3m:
+                            state["s3_mode_tag"] = f" [{s3m.upper()}]"
+                        else:
+                            state["s3_mode_tag"] = ""
                     if d3.get("fallback_commands"):
                         state["s2_fb"] = ", ".join(str(c) for c in d3["fallback_commands"])
                 elif etype == "handoff_trigger":
