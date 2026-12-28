@@ -624,6 +624,25 @@ class StrategicSystem3Decision(BaseModel):
     )
 
 
+def _normalize_motion_command(cmd: str) -> str:
+    """Normalize and deduplicate CraftJarvis Motion_policy tokens while preserving order.
+
+    ``Motion_policy`` controls magnitude via ``ticks``, so repeated tokens like
+    ``'turn left,turn left'`` degrade conditioning; collapse them to ``'turn left'``.
+    """
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw_tok in (cmd or "").split(","):
+        tok = " ".join(raw_tok.strip().split()).replace(" / ", "/")
+        if not tok:
+            continue
+        key = tok.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(tok)
+    return ",".join(cleaned)
+
+
 def resolve_plan_steps(decision: StrategicSystem3Decision) -> list[StrategicStep]:
     """Normalize an S3 decision into an ordered 1-3 step CraftJarvis action chunk.
 
@@ -633,10 +652,10 @@ def resolve_plan_steps(decision: StrategicSystem3Decision) -> list[StrategicStep
     steps: list[StrategicStep] = []
     raw_steps = getattr(decision, "plan_steps", None) or []
     for st in raw_steps[:3]:
-        cmd = (st.command or "").strip()
+        mode = "motion" if st.mode == "motion" else "grounding"
+        cmd = _normalize_motion_command(st.command) if mode == "motion" else (st.command or "").strip()
         if not cmd:
             continue
-        mode = "motion" if st.mode == "motion" else "grounding"
         ticks = max(15, min(200, int(st.ticks or (60 if mode == "motion" else 100))))
         hint = (st.target_hint or ("" if mode == "motion" else (decision.target_hint or ""))).strip()
         steps.append(StrategicStep(mode=mode, command=cmd, target_hint=hint, ticks=ticks))
@@ -646,7 +665,7 @@ def resolve_plan_steps(decision: StrategicSystem3Decision) -> list[StrategicStep
 
     # Legacy fallback conversion
     s3_mode = str(getattr(decision, "s2_mode", "grounding") or "grounding").strip().lower()
-    m_cmd = str(getattr(decision, "motion_command", "") or "").strip()
+    m_cmd = _normalize_motion_command(str(getattr(decision, "motion_command", "") or ""))
     m_ticks = max(15, min(200, int(getattr(decision, "motion_ticks", 60) or 60)))
     g_cmd = str(getattr(decision, "tactical_directive", "") or "").strip()
     g_hint = str(getattr(decision, "target_hint", "") or "").strip()
@@ -752,18 +771,21 @@ class StrategicSystem3Orchestrator:
             f"- `mode='motion'` -> Local S1 (Motion_policy-2509): an open-loop egocentric motor policy that "
             f"executes comma-separated CraftJarvis motion tokens (`move forward/backward/left/right`, `sprint`, "
             f"`sneak`, `jump`, `turn up/down/left/right`, `attack/mine`, `place/use`) for `ticks` (20 ticks = 1 s). "
-            f"Because it is open-loop, it does NOT visually check for obstacles or hazards while running. "
-            f"Use it purposefully to frame the camera, relocate, climb, scan, or perform brief egocentric actions, "
-            f"and keep open-loop steps concise.\n\n"
+            f"Never repeat a token inside one command (write `turn left`, not `turn left,turn left` — magnitude "
+            f"is controlled by `ticks`). Because it is open-loop, it does NOT visually check for obstacles or "
+            f"hazards while running; use it purposefully to frame the camera, relocate, climb, scan, or perform "
+            f"brief egocentric actions, and keep open-loop steps concise.\n\n"
             f"## General Minecraft Principles\n"
             f"1. Tech tree & crafting: gather enough raw materials before crafting intermediate items "
             f"(e.g. >=3 wood logs before planks/table/sticks/wooden_pickaxe). Once materials are ready, batch "
             f"the full craft+equip chain in one `fallback_commands` list (up to 8 commands) in dependency order. "
             f"Never craft duplicate tools/tables/furnaces already in inventory, and never repeat a failed command "
             f"unless inventory changed. Equip the appropriate tool before mining harder blocks.\n"
-            f"2. Spatial & bodily awareness: reason from BOTH the current image and Proprioception "
+            f"2. Spatial, bodily & terrain awareness: reason from BOTH the current image and Proprioception "
             f"(camera pitch/yaw, altitude y, displacement, health, water/air). Think like a skilled Minecraft "
-            f"player about where you are looking, how terrain is structured, and how to stay safe and mobile.\n"
+            f"player about where you are looking, how terrain is structured, and how to stay safe and mobile "
+            f"(remember you can only jump 1 block high — if blocked by a taller wall or enclosure, carve a step "
+            f"with `attack/mine` or build up with `jump,place/use` rather than repeatedly jumping into the wall).\n"
             f"3. High-level chunking: chain 2-3 complementary steps in `plan_steps` when a single step is not "
             f"enough (e.g. frame/orient camera or reposition with `motion`, then interact with `grounding`, or "
             f"re-frame after a motion). Never put crafting/equipping inside `plan_steps` (`fallback_commands` "

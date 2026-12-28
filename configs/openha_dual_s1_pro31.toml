@@ -1,0 +1,75 @@
+# Dual-S1 OpenHA-7B stack with Gemini 3.1 Pro Preview S3 (low thinking, receding-horizon chunking)
+# - S3 (Cloud Strategic): Gemini 3.1 Pro Preview (thinking_level = "low", 12s receding-horizon poll)
+# - S2 (Local Tactical): OpenHA-7B Q4_K_M + mmproj-F16 via llama-server on :11000
+# - S1 (Dual Local Motor): ROCKET-3-1.5x + SAM-2.1-tiny & Motion_policy-2509
+
+[sim]
+target_hz = 20
+obs_size = [224, 224]
+render_size = [640, 360]
+gpu_render = false
+max_episode_ticks = 6000
+
+[system1]
+backend = "dual_s1"
+repo_id = "CraftJarvis/ROCKET-3-1.5x"
+filename = "rocket3.ckpt"
+motion_repo_id = "CraftJarvis/Minecraft-Motion_policy-2509"
+dtype = "bf16"
+deterministic = false
+reset_memory_on_goal = false
+pause_on_replan = false
+soft_replan_no_pause = true
+temperature = 1.0
+max_cam_deg = 15.0
+cam_ema_alpha = 0.0
+scan_explore = false
+ego_primitives = false
+include_dig_down = false
+auto_unstick_on_stall = false
+reproject_3d = false
+use_sam2 = true
+include_use_subtasks = true
+explore_motion = "move forward,jump"
+
+[system2]
+provider = "google-genai"
+model = "gemini-3.1-pro-preview"
+media_resolution = "medium"
+thinking_level = "low"
+poll_interval_sec = 12.0
+frame_max_dim = 512
+max_records = 8
+max_landmarks = 6
+crafting_memory = true
+rich_s2 = true
+
+[system2_local]
+enabled = true
+mode = "openha_grounding_coa"
+base_url = "http://127.0.0.1:11000"
+model = "openha-7b-Q4_K_M"
+poll_interval_sec = 6.0
+n_frames = 1
+history_turns = 0
+temperature = 0.7
+top_p = 0.99
+no_approach = true
+frame_width = 384
+frame_height = 216
+max_tokens = 64
+motion_budget_ticks = 100
+timeout_sec = 10.0
+
+[detector]
+vis_low_threshold = 0.20
+vis_low_ticks = 20
+vis_drop_delta = 0.45
+vis_drop_sustain_ticks = 10
+val_drop_delta = 0.45
+val_drop_sustain_ticks = 30
+stall_window_ticks = 40
+stall_min_disp_m = 0.35
+cooldown_ticks = 25
+min_ticks_before_failure = 30
+min_inv_gain_for_handoff = 3

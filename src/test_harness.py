@@ -1254,12 +1254,12 @@ class TestWave45ControlUpgrades(unittest.TestCase):
             self.assertEqual(legacy_steps[1].mode, "grounding")
             self.assertEqual(legacy_steps[1].command, "Mine the stone block.")
 
-            # Multi-step receding-horizon action chunk (capped at 3 steps)
+            # Multi-step receding-horizon action chunk (capped at 3 steps + deduplicated motion tokens)
             chunk_dec = StrategicSystem3Decision(
                 observation="Chunking orientation + grounding.",
                 plan_steps=[
-                    StrategicStep(mode="motion", command="turn right", ticks=35),
-                    StrategicStep(mode="motion", command="turn up", ticks=25),
+                    StrategicStep(mode="motion", command="turn right, turn right, attack / mine", ticks=35),
+                    StrategicStep(mode="motion", command="turn up,turn up", ticks=25),
                     StrategicStep(mode="grounding", command="Mine the stone block.", target_hint="stone", ticks=100),
                     StrategicStep(mode="motion", command="move forward", ticks=40),
                 ],
@@ -1267,6 +1267,8 @@ class TestWave45ControlUpgrades(unittest.TestCase):
             resolved = resolve_plan_steps(chunk_dec)
             self.assertEqual(len(resolved), 3)
             self.assertEqual([s.mode for s in resolved], ["motion", "motion", "grounding"])
+            self.assertEqual(resolved[0].command, "turn right,attack/mine")
+            self.assertEqual(resolved[1].command, "turn up")
             self.assertEqual(resolved[2].target_hint, "stone")
 
             # General body spec prompt: no hardcoded stone dig-down macro
