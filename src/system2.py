@@ -567,9 +567,9 @@ class StrategicStep(BaseModel):
     )
     ticks: int = Field(
         default=80,
-        ge=15,
+        ge=8,
         le=200,
-        description="Step duration in ticks (20 ticks = 1 s). Keep open-loop motion steps concise (20-80t); grounding steps 80-160t.",
+        description="Step duration in ticks (20 ticks = 1 s). Camera turns slew ~4-6 deg/tick (use 10-20t for pitch/yaw framing); grounding steps 80-160t.",
     )
 
 
@@ -656,7 +656,7 @@ def resolve_plan_steps(decision: StrategicSystem3Decision) -> list[StrategicStep
         cmd = _normalize_motion_command(st.command) if mode == "motion" else (st.command or "").strip()
         if not cmd:
             continue
-        ticks = max(15, min(200, int(st.ticks or (60 if mode == "motion" else 100))))
+        ticks = max(8, min(200, int(st.ticks or (40 if mode == "motion" else 100))))
         hint = (st.target_hint or ("" if mode == "motion" else (decision.target_hint or ""))).strip()
         steps.append(StrategicStep(mode=mode, command=cmd, target_hint=hint, ticks=ticks))
 
@@ -780,9 +780,11 @@ class StrategicSystem3Orchestrator:
             f"executes comma-separated CraftJarvis motion tokens (`move forward/backward/left/right`, `sprint`, "
             f"`sneak`, `jump`, `turn up/down/left/right`, `attack/mine`, `place/use`) for `ticks` (20 ticks = 1 s). "
             f"Never repeat a token inside one command (write `turn left`, not `turn left,turn left` — magnitude "
-            f"is controlled by `ticks`). Because it is open-loop, it does NOT visually check for obstacles or "
-            f"hazards while running; use it purposefully to frame the camera, relocate, climb, scan, or perform "
-            f"brief egocentric actions, and keep open-loop steps concise.\n\n"
+            f"is controlled by `ticks`). Camera turns (`turn up/down/left/right`) slew fast at ~4-6 deg/tick "
+            f"(~80-120 deg/s), so use short `10-20` tick turns to level pitch or pan ~60-90 deg (40-60t overshoots "
+            f"to +/-90 deg). Because it is open-loop, it does NOT visually check for obstacles or hazards while "
+            f"running; prefer short `motion` framing/locomotion steps followed by a `grounding` step so ROCKET-3 "
+            f"stays engaged on targets.\n\n"
             f"## General Minecraft Principles\n"
             f"1. Tech tree & crafting: gather enough raw materials before crafting intermediate items "
             f"(e.g. >=3 wood logs before planks/table/sticks/wooden_pickaxe). Once materials are ready, batch "
