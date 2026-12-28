@@ -544,45 +544,72 @@ class SpatialSystem2Orchestrator:
             return None, {"error": err_str[:200], "latency_ms": round(dt_ms, 1)}
 
 
-class StrategicSystem3Decision(BaseModel):
-    """Cloud System 3 strategic planner decision for the 3-layer S3 -> S2 -> S1 split."""
+class StrategicStep(BaseModel):
+    """One step in an S3 receding-horizon high-level action chunk (CraftJarvis vocabulary)."""
 
-    observation: str = Field(
-        description="Brief 1-sentence strategic status of overall objective progression."
-    )
-    tactical_directive: str = Field(
+    mode: Literal["grounding", "motion"] = Field(
         description=(
-            "Concrete, actionable 1-sentence immediate directive for local tactical S2 "
-            "(e.g. 'Gather 3-4 wood logs from nearby trees.' or 'Look down, dig through dirt to stone, and mine 3 cobblestone.')."
+            "'grounding' to visually lock onto a visible target via OpenHA -> ROCKET-3; "
+            "'motion' to execute an open-loop egocentric Motion_policy command."
+        )
+    )
+    command: str = Field(
+        description=(
+            "CraftJarvis vocabulary command. For mode='grounding', a concise imperative "
+            "(e.g. 'Mine the oak log from the tree.', 'Mine the stone block.', 'Kill the sheep.'). "
+            "For mode='motion', comma-separated Motion_policy actions "
+            "(e.g. 'turn right', 'turn up', 'move forward,jump', 'turn down,attack/mine')."
         )
     )
     target_hint: str = Field(
         default="",
-        description="Short visual target name for local S2 (e.g. 'oak_log', 'stone', 'dirt', 'sheep').",
+        description="Short visual target class for mode='grounding' (e.g. 'oak_log', 'stone', 'sheep'), or '' for motion.",
+    )
+    ticks: int = Field(
+        default=80,
+        ge=15,
+        le=200,
+        description="Step duration in ticks (20 ticks = 1 s). Keep open-loop motion steps concise (20-80t); grounding steps 80-160t.",
+    )
+
+
+class StrategicSystem3Decision(BaseModel):
+    """Cloud System 3 strategic planner decision for the 3-layer S3 -> S2 -> S1 split."""
+
+    observation: str = Field(
+        description="Brief 1-sentence strategic status of overall objective progression and body/environment state."
+    )
+    plan_steps: list[StrategicStep] = Field(
+        default_factory=list,
+        description=(
+            "Ordered receding-horizon chunk of 1-3 CraftJarvis steps executed sequentially "
+            "(superseded when a fresh S3 update arrives)."
+        ),
+    )
+    tactical_directive: str = Field(
+        default="",
+        description=(
+            "Summary grounding directive for display/fallback (e.g. 'Mine the oak log from the tree.'). "
+            "When plan_steps is provided, plan_steps is authoritative."
+        ),
+    )
+    target_hint: str = Field(
+        default="",
+        description="Short visual target name for local S2 (e.g. 'oak_log', 'stone', 'sheep').",
     )
     s2_mode: Literal["grounding", "motion", "motion_then_ground"] = Field(
         default="grounding",
-        description=(
-            "Execution mode for local S2 / Dual-S1: "
-            "'grounding' when target is clearly visible now (OpenHA grounding -> ROCKET-3); "
-            "'motion' for pure egocentric motion via Motion_policy; "
-            "'motion_then_ground' to FIRST run motion_command for motion_ticks via Motion_policy "
-            "(e.g. turn around to find trees, or pitch straight down and dig through dirt to expose stone) "
-            "and THEN switch to OpenHA grounding -> ROCKET-3 for tactical_directive."
-        ),
+        description="Legacy single-step execution mode (used only if plan_steps is empty).",
     )
     motion_command: str = Field(
         default="",
-        description=(
-            "Motion_policy command for 'motion' or 'motion_then_ground' "
-            "(e.g. 'turn down,attack/mine', 'turn right', 'turn left', 'move forward,jump', 'turn up,move forward,jump')."
-        ),
+        description="Legacy Motion_policy command (used only if plan_steps is empty).",
     )
     motion_ticks: int = Field(
         default=60,
-        ge=20,
+        ge=15,
         le=240,
-        description="Duration in ticks (20 ticks = 1s) for the Motion_policy phase before handing off to grounding (use 180-200 for digging down through forest dirt to stone).",
+        description="Legacy motion duration in ticks (used only if plan_steps is empty).",
     )
     fallback_commands: list[str] = Field(
         default_factory=list,
@@ -595,6 +622,42 @@ class StrategicSystem3Decision(BaseModel):
         default=False,
         description="True only when all parts of the overall objective are verified complete in inventory.",
     )
+
+
+def resolve_plan_steps(decision: StrategicSystem3Decision) -> list[StrategicStep]:
+    """Normalize an S3 decision into an ordered 1-3 step CraftJarvis action chunk.
+
+    Uses ``decision.plan_steps`` when present; otherwise converts legacy
+    ``s2_mode`` / ``motion_command`` / ``tactical_directive`` fields seamlessly.
+    """
+    steps: list[StrategicStep] = []
+    raw_steps = getattr(decision, "plan_steps", None) or []
+    for st in raw_steps[:3]:
+        cmd = (st.command or "").strip()
+        if not cmd:
+            continue
+        mode = "motion" if st.mode == "motion" else "grounding"
+        ticks = max(15, min(200, int(st.ticks or (60 if mode == "motion" else 100))))
+        hint = (st.target_hint or ("" if mode == "motion" else (decision.target_hint or ""))).strip()
+        steps.append(StrategicStep(mode=mode, command=cmd, target_hint=hint, ticks=ticks))
+
+    if steps:
+        return steps
+
+    # Legacy fallback conversion
+    s3_mode = str(getattr(decision, "s2_mode", "grounding") or "grounding").strip().lower()
+    m_cmd = str(getattr(decision, "motion_command", "") or "").strip()
+    m_ticks = max(15, min(200, int(getattr(decision, "motion_ticks", 60) or 60)))
+    g_cmd = str(getattr(decision, "tactical_directive", "") or "").strip()
+    g_hint = str(getattr(decision, "target_hint", "") or "").strip()
+
+    if s3_mode in ("motion", "motion_then_ground") and m_cmd:
+        steps.append(StrategicStep(mode="motion", command=m_cmd, target_hint="", ticks=m_ticks))
+        if s3_mode == "motion_then_ground" and g_cmd:
+            steps.append(StrategicStep(mode="grounding", command=g_cmd, target_hint=g_hint, ticks=120))
+    elif g_cmd:
+        steps.append(StrategicStep(mode="grounding", command=g_cmd, target_hint=g_hint, ticks=120))
+    return steps
 
 
 class StrategicSystem3Orchestrator:
@@ -674,10 +737,43 @@ class StrategicSystem3Orchestrator:
         craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
         proprio_line = f"Proprioception: {proprioception_text}\n" if proprioception_text else ""
         return (
-            f"You are the System 3 strategic planner for a Minecraft survival agent.\n"
-            f"A fast local System 2 VLM handles 2D pointing, mining, navigation, and unstuck moves.\n"
-            f"Your job is ONLY: (a) decide the next concrete 1-sentence tactical_directive for local S2, "
-            f"and (b) emit deterministic crafting/equipping fallback_commands whenever materials are ready.\n\n"
+            f"You are System 3, the high-level strategic player for a Minecraft survival agent.\n"
+            f"You do not press raw keys directly; you play by emitting:\n"
+            f"(a) deterministic crafting/equipping `fallback_commands` whenever materials are ready, and\n"
+            f"(b) a receding-horizon action chunk `plan_steps` (1-3 ordered steps in CraftJarvis vocabulary) "
+            f"for your two lower layers. Fresh S3 updates will replace remaining steps before they finish.\n\n"
+            f"## Your Body (2 Lower Layers)\n"
+            f"- `mode='grounding'` -> Local S2 (OpenHA-7B) + ROCKET-3: a stateless 1-frame visual pointer and "
+            f"closed-loop visuomotor policy. It sees ONLY the current camera frame (no inventory, no memory, no "
+            f"pitch/yaw, no health/depth). It excels at locking onto and mining, hunting, or approaching a target "
+            f"that is CURRENTLY VISIBLE in the frame when given a short CraftJarvis imperative "
+            f"(e.g. 'Mine the oak log from the tree.', 'Mine the stone block.', 'Kill the sheep.'). "
+            f"It cannot see off-screen targets or decide to re-aim the camera on its own.\n"
+            f"- `mode='motion'` -> Local S1 (Motion_policy-2509): an open-loop egocentric motor policy that "
+            f"executes comma-separated CraftJarvis motion tokens (`move forward/backward/left/right`, `sprint`, "
+            f"`sneak`, `jump`, `turn up/down/left/right`, `attack/mine`, `place/use`) for `ticks` (20 ticks = 1 s). "
+            f"Because it is open-loop, it does NOT visually check for obstacles or hazards while running. "
+            f"Use it purposefully to frame the camera, relocate, climb, scan, or perform brief egocentric actions, "
+            f"and keep open-loop steps concise.\n\n"
+            f"## General Minecraft Principles\n"
+            f"1. Tech tree & crafting: gather enough raw materials before crafting intermediate items "
+            f"(e.g. >=3 wood logs before planks/table/sticks/wooden_pickaxe). Once materials are ready, batch "
+            f"the full craft+equip chain in one `fallback_commands` list (up to 8 commands) in dependency order. "
+            f"Never craft duplicate tools/tables/furnaces already in inventory, and never repeat a failed command "
+            f"unless inventory changed. Equip the appropriate tool before mining harder blocks.\n"
+            f"2. Spatial & bodily awareness: reason from BOTH the current image and Proprioception "
+            f"(camera pitch/yaw, altitude y, displacement, health, water/air). Think like a skilled Minecraft "
+            f"player about where you are looking, how terrain is structured, and how to stay safe and mobile.\n"
+            f"3. High-level chunking: chain 2-3 complementary steps in `plan_steps` when a single step is not "
+            f"enough (e.g. frame/orient camera or reposition with `motion`, then interact with `grounding`, or "
+            f"re-frame after a motion). Never put crafting/equipping inside `plan_steps` (`fallback_commands` "
+            f"execute immediately). For `mode='grounding'`, always set a clean short CraftJarvis imperative and "
+            f"`target_hint` (and also mirror the main grounding target in `tactical_directive`/`target_hint`).\n"
+            f"4. Adaptation: respect PlanState failures, DEPS explanations, and exhausted zones; change direction "
+            f"or approach when an attempt stalls.\n"
+            f"5. Completion: set `goal_complete=true` (with `fallback_commands=[]`) ONLY when EVERY required item "
+            f"in the objective is verified present in Ground-truth inventory.\n\n"
+            f"## Current State\n"
             f"Overall objective: {goal}\n"
             f"Trigger: {trigger_reason}\n"
             f"Previous S3 directive: {current_directive}\n"
@@ -685,24 +781,6 @@ class StrategicSystem3Orchestrator:
             f"{craft_line}"
             f"{proprio_line}"
             f"{memory_text}\n\n"
-            f"Rules:\n"
-            f"1. Check inventory & craftable recipes against ALL steps of the objective. Do NOT craft planks/table/sticks until you have >=3 total wood logs (2 logs = 8 planks, which is 1 plank short of wooden_pickaxe!). As soon as >=3 logs are in inventory, "
-            f"batch the ENTIRE craft+equip chain in ONE fallback_commands list (up to 8 commands) in dependency order: "
-            f"e.g. with >=3 logs emit ['craft:planks','craft:planks','craft:planks','craft:crafting_table','craft:sticks','craft:wooden_pickaxe','equip:wooden_pickaxe']; "
-            f"with >=3 cobblestone (and no stone_pickaxe yet) emit ['craft:stone_pickaxe','equip:stone_pickaxe']; with >=8 cobblestone (and no furnace yet) emit ['craft:furnace']. "
-            f"Never craft a duplicate tool/table/furnace already in inventory. Always equip wooden_pickaxe before mining stone.\n"
-            f"2. Never repeat a command that already failed in Recent tool calls unless inventory changed.\n"
-            f"3. Respect PlanState failed attempts, DEPS failure explanations, and exhausted zones: if a zone is exhausted, instruct local S2 to relocate >=15m away before retrying that target.\n"
-            f"4. Set tactical_directive to a concise, natural CraftJarvis-style instruction for the NEXT physical target action AFTER any fallback_commands complete "
-            f"(e.g., 'Mine the oak log from the tree.', 'Mine the stone block.', 'Kill the sheep.'). "
-            f"NEVER put crafting/equipping instructions in tactical_directive (fallback_commands execute immediately in 1 tick!). "
-            f"NEVER start tactical_directive with 'Approach ...' when the goal is to mine, chop, or hunt.\n"
-            f"5. Choose s2_mode carefully to coordinate Dual-S1 (ROCKET-3 for visible targets vs Motion_policy for egocentric motion/search/digging):\n"
-            f"   - If the desired target (tree trunk/oak_log, gray stone/cobblestone, sheep) IS clearly visible in the frame: set s2_mode='grounding', motion_command=''.\n"
-            f"   - If the desired target is NOT visible in the frame (e.g. facing bare rock when you need wood logs, or facing a wall): set s2_mode='motion_then_ground', motion_command='turn right' (or 'turn left' or 'move forward,jump'), motion_ticks=45, and tactical_directive='Mine the oak log from the tree.' (or target).\n"
-            f"   - CRITICAL FOR STONE IN FOREST/GRASS: When you have a pickaxe (or are crafting+equipping wooden_pickaxe in this turn's fallback_commands) and need stone/cobblestone, if NO gray stone is visibly exposed in the frame, remember stone is 4-5 blocks UNDERNEATH the grass/dirt! Set s2_mode='motion_then_ground', motion_command='turn down,attack/mine', motion_ticks=180, tactical_directive='Mine the stone block.', target_hint='stone'. If you already dug some dirt and still don't see gray stone, emit another s2_mode='motion_then_ground' with motion_command='turn down,attack/mine', motion_ticks=180!\n"
-            f"   - If trapped in a pit/hole and needing a surface target (trees/sheep): set s2_mode='motion_then_ground', motion_command='turn up,move forward,jump', motion_ticks=60.\n"
-            f"6. Before setting goal_complete=true, verify EVERY SINGLE required item named in GOAL is present in INVENTORY (e.g. if GOAL asks for stone_pickaxe, stone_sword, AND furnace, do NOT set goal_complete=true until ALL THREE are in INVENTORY!). As soon as ALL required items are verified in INVENTORY (and any requested equip is done), IMMEDIATELY set goal_complete=true with empty fallback_commands=[].\n"
             f"{tool_section}"
             f"Return valid JSON matching the schema."
         )

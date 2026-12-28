@@ -1231,8 +1231,14 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         self.assertTrue(grounding_matches_target_hint("stone", "stone"))
 
         try:
-            from system2 import StrategicSystem3Decision
+            from system2 import (
+                StrategicStep,
+                StrategicSystem3Decision,
+                StrategicSystem3Orchestrator,
+                resolve_plan_steps,
+            )
 
+            # Legacy single-step fields still resolve cleanly into a 2-step chunk
             s3d = StrategicSystem3Decision(
                 observation="Need stone beneath dirt.",
                 tactical_directive="Mine the stone block.",
@@ -1241,9 +1247,44 @@ class TestWave45ControlUpgrades(unittest.TestCase):
                 motion_command="turn down,attack/mine",
                 motion_ticks=120,
             )
-            self.assertEqual(s3d.s2_mode, "motion_then_ground")
-            self.assertEqual(s3d.motion_command, "turn down,attack/mine")
-            self.assertEqual(s3d.motion_ticks, 120)
+            legacy_steps = resolve_plan_steps(s3d)
+            self.assertEqual(len(legacy_steps), 2)
+            self.assertEqual(legacy_steps[0].mode, "motion")
+            self.assertEqual(legacy_steps[0].command, "turn down,attack/mine")
+            self.assertEqual(legacy_steps[1].mode, "grounding")
+            self.assertEqual(legacy_steps[1].command, "Mine the stone block.")
+
+            # Multi-step receding-horizon action chunk (capped at 3 steps)
+            chunk_dec = StrategicSystem3Decision(
+                observation="Chunking orientation + grounding.",
+                plan_steps=[
+                    StrategicStep(mode="motion", command="turn right", ticks=35),
+                    StrategicStep(mode="motion", command="turn up", ticks=25),
+                    StrategicStep(mode="grounding", command="Mine the stone block.", target_hint="stone", ticks=100),
+                    StrategicStep(mode="motion", command="move forward", ticks=40),
+                ],
+            )
+            resolved = resolve_plan_steps(chunk_dec)
+            self.assertEqual(len(resolved), 3)
+            self.assertEqual([s.mode for s in resolved], ["motion", "motion", "grounding"])
+            self.assertEqual(resolved[2].target_hint, "stone")
+
+            # General body spec prompt: no hardcoded stone dig-down macro
+            dummy_s3 = StrategicSystem3Orchestrator.__new__(StrategicSystem3Orchestrator)
+            dummy_s3.enable_tools = True
+            prompt = dummy_s3._build_prompt(
+                goal="Craft a stone_pickaxe",
+                current_directive="",
+                inventory_summary="wooden_pickaxe: 1",
+                craftable_text="(none)",
+                memory_text="PlanState: phase=init",
+                trigger_reason="poll",
+                proprioception_text="pitch=+10deg (level), yaw=0deg, y=64.0, hp=20.0/20, water=no",
+            )
+            self.assertIn("Your Body (2 Lower Layers)", prompt)
+            self.assertIn("General Minecraft Principles", prompt)
+            self.assertIn("hp=20.0/20", prompt)
+            self.assertNotIn("CRITICAL FOR STONE", prompt)
         except ModuleNotFoundError:
             pass
 

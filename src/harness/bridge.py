@@ -271,13 +271,13 @@ class HarnessBridge:
             self.events.append({"tick": tick, "type": "s3_trigger", "reason": reason})
         self.s3_replan_event.set()
 
-    def try_escalate_s3(self, tick: int, cooldown_ticks: int = 200) -> bool:
-        """Thread-safely debounce and trigger an S2 -> S3 escalation."""
+    def try_escalate_s3(self, tick: int, cooldown_ticks: int = 200, reason: str = "s2_escalate") -> bool:
+        """Thread-safely debounce and trigger an S2/detector -> S3 escalation."""
         with self.lock:
             if (tick - self.last_s3_escalate_tick) < cooldown_ticks:
                 return False
             self.last_s3_escalate_tick = tick
-        self.request_s3_replan(tick, "s2_escalate")
+        self.request_s3_replan(tick, reason)
         return True
 
     def read_for_local_s2(

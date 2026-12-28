@@ -50,8 +50,10 @@ from local_s2 import LocalTacticalS2, OpenHALocalS2
 from system2 import (
     SpatialSystem2Decision,
     SpatialSystem2Orchestrator,
+    StrategicStep,
     StrategicSystem3Decision,
     StrategicSystem3Orchestrator,
+    resolve_plan_steps,
 )
 
 try:
@@ -210,10 +212,12 @@ def s3_worker_loop(
         )
         bridge.post_s3_decision(tick, decision, meta, reason)
         if decision is not None:
+            resolved_steps = resolve_plan_steps(decision)
+            chunk_str = " -> ".join(
+                f"{st.mode}:{st.command!r}({st.ticks}t)" for st in resolved_steps
+            ) or f"{getattr(decision, 's2_mode', 'grounding')}:{decision.tactical_directive!r}"
             print(
-                f"[s3 @ tick {tick}] trigger={reason} mode={getattr(decision, 's2_mode', 'grounding')} "
-                f"motion={getattr(decision, 'motion_command', '')!r}({getattr(decision, 'motion_ticks', 0)}t) "
-                f"directive={decision.tactical_directive!r} "
+                f"[s3 @ tick {tick}] trigger={reason} chunk=[{chunk_str}] "
                 f"hint={decision.target_hint!r} cmds={decision.fallback_commands} "
                 f"done={decision.goal_complete} ({meta.get('latency_ms')} ms, "
                 f"tok={meta.get('input_tokens')}/{meta.get('output_tokens')}) | {decision.observation}",
@@ -654,10 +658,19 @@ def main() -> None:
     })
 
     def _format_proprio(pose: CameraPose | None, disp_m: float) -> str:
-        if pose is None:
-            return ""
-        pitch_desc = "looking up" if pose.pitch < -25 else ("looking down" if pose.pitch > 25 else "level")
-        return f"pitch={pose.pitch:+.0f}deg ({pitch_desc}), yaw={pose.yaw:+.0f}deg, y={pose.y:.1f}, disp_subtask={disp_m:.1f}m"
+        parts: list[str] = []
+        if pose is not None:
+            pitch_desc = "looking up" if pose.pitch < -25 else ("looking down" if pose.pitch > 25 else "level")
+            parts.append(f"pitch={pose.pitch:+.0f}deg ({pitch_desc}), yaw={pose.yaw:+.0f}deg, y={pose.y:.1f}")
+        parts.append(f"disp_subtask={disp_m:.1f}m")
+        if hasattr(env, "hazard_telemetry"):
+            hp, in_water, air = env.hazard_telemetry()
+            if hp is not None:
+                parts.append(f"hp={hp:.1f}/20")
+            parts.append(f"water={'yes' if in_water else 'no'}")
+            if air is not None and (in_water or air < 300):
+                parts.append(f"air={air:.0f}")
+        return ", ".join(parts)
 
     def _format_craftable() -> str:
         if not crafting_memory:
@@ -752,8 +765,10 @@ def main() -> None:
     waiting_for_handoff_replan = should_pause_on_trigger("init", pause_on_replan, soft_replan_no_pause)
     waiting_gen = init_gen if waiting_for_handoff_replan else 0
     replan_wait_start_tick = 0
-    s3_motion_phase_end_tick = -1
-    s3_motion_then_ground = False
+    s3_plan_queue: list[StrategicStep] = []
+    s3_active_step_mode: str = ""
+    s3_step_end_tick: int = -1
+    consecutive_pose_stalls: int = 0
     goal_completed = False
     subtask_switches = 0
     tool_calls = 0
@@ -867,16 +882,14 @@ def main() -> None:
                             flush=True,
                         )
                         break
-                    # If S3 requested an explicit Motion_policy phase (e.g. turn around or dig straight down through dirt),
-                    # execute it natively on Motion_policy first, then hand off to OpenHA grounding -> ROCKET-3.
-                    s3_mode = str(getattr(s3_dec, "s2_mode", "grounding") or "grounding").strip().lower()
-                    s3_motion_cmd = str(getattr(s3_dec, "motion_command", "") or "").strip()
-                    s3_motion_t = max(20, min(240, int(getattr(s3_dec, "motion_ticks", 60) or 60)))
+                    # Receding-horizon high-level action chunking: replace any unfinished steps
+                    # from the previous chunk with the fresh 1-3 step CraftJarvis sequence.
+                    new_steps = resolve_plan_steps(s3_dec)
                     if any_tool_ok and (
-                        "craft" in (s3_dec.tactical_directive or "").lower()
-                        or (s3_mode in ("motion", "motion_then_ground") and not s3_motion_cmd)
+                        not new_steps
+                        or all("craft" in (st.command or "").lower() for st in new_steps)
                     ):
-                        # S3 just finished a craft+equip batch without specifying the next motor phase; wake S3 immediately on updated inventory
+                        # S3 finished a craft+equip batch without a valid next motor step; wake S3 immediately
                         bridge.update_snapshot(
                             tick,
                             frame,
@@ -886,38 +899,123 @@ def main() -> None:
                             proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                         )
                         bridge.request_s3_replan(tick, "post_craft_transition")
-                    if (
-                        backend_name in ("dual_s1", "motion_policy")
-                        and s3_mode in ("motion", "motion_then_ground")
-                        and s3_motion_cmd
-                    ):
+
+                    s3_plan_queue = list(new_steps)
+                    s3_active_step_mode = ""
+                    s3_step_end_tick = -1
+
+                    if s3_plan_queue:
+                        step0 = s3_plan_queue.pop(0)
+                        if step0.mode == "motion" and backend_name in ("dual_s1", "motion_policy"):
+                            motion_goal = GoalSpec(
+                                skill_id="explore_for",
+                                instruction=f"Motion: {step0.command}",
+                                interaction_type="approach",
+                                target_point_yx=None,
+                                goal_image=frame,
+                                max_ticks=step0.ticks,
+                                metadata={"target_label": step0.command, "motion": step0.command},
+                            )
+                            agent.set_goal(motion_goal)
+                            subtask_switches += 1
+                            active_subtask_id = "explore_for"
+                            active_target_label = step0.command
+                            active_interaction = "approach"
+                            subtask_start_tick = tick
+                            subtask_start_inv = dict(cur_inv_counts)
+                            s3_active_step_mode = "motion"
+                            s3_step_end_tick = tick + step0.ticks
+                            detector.reset_subtask(
+                                tick=tick,
+                                subtask_id="explore_for",
+                                budget_ticks=step0.ticks + 20,
+                                initial_inventory=subtask_start_inv,
+                                has_target_mask=False,
+                                subtask_spec=get_subtask("explore_for"),
+                                target_label=step0.command,
+                                target_hint=s3_dec.target_hint,
+                            )
+                            with bridge.lock:
+                                bridge.subtask_start_tick = tick
+                                bridge.events.append({
+                                    "tick": tick,
+                                    "type": "switch",
+                                    "subtask": "explore_for",
+                                    "interaction": "motion",
+                                    "target": step0.command,
+                                    "pt": None,
+                                    "box": None,
+                                    "mask_pct": 0.0,
+                                    "reproj_3d": False,
+                                    "s1_active": getattr(agent, "active_backend", backend_name),
+                                    "s3_chunk_remaining": len(s3_plan_queue),
+                                })
+                            print(
+                                f"[s3-chunk @ tick {tick}] start motion={step0.command!r} ({step0.ticks}t) | queued={len(s3_plan_queue)}",
+                                flush=True,
+                            )
+                        else:
+                            # Grounding step -> update directive for OpenHA S2 and wake if changed/tool-triggered
+                            step_hint = step0.target_hint or s3_dec.target_hint
+                            bridge.set_directive(step0.command, step_hint)
+                            s3_active_step_mode = "grounding"
+                            s3_step_end_tick = tick + step0.ticks
+                            if should_wake_s2_on_s3(
+                                prev_dir,
+                                prev_hint,
+                                step0.command,
+                                step_hint,
+                                any_tool_ok=any_tool_ok,
+                            ) or bool(s3_plan_queue):
+                                bridge.update_snapshot(
+                                    tick,
+                                    frame,
+                                    cur_inv_summary,
+                                    pose=cur_pose,
+                                    craftable_text=_format_craftable(),
+                                    proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                                )
+                                s3_gen = bridge.request_replan(tick, "s3_directive_update")
+                                if should_pause_on_trigger("s3_directive_update", pause_on_replan, soft_replan_no_pause):
+                                    waiting_for_handoff_replan = True
+                                    waiting_gen = s3_gen
+                                    replan_wait_start_tick = tick
+
+            # Advance S3 high-level action chunk when the current step's tick budget completes
+            if three_layer and s3_step_end_tick >= 0 and tick >= s3_step_end_tick:
+                finished_mode = s3_active_step_mode
+                s3_active_step_mode = ""
+                s3_step_end_tick = -1
+                if s3_plan_queue:
+                    nxt = s3_plan_queue.pop(0)
+                    if nxt.mode == "motion" and backend_name in ("dual_s1", "motion_policy"):
                         motion_goal = GoalSpec(
                             skill_id="explore_for",
-                            instruction=f"Motion: {s3_motion_cmd}",
+                            instruction=f"Motion: {nxt.command}",
                             interaction_type="approach",
                             target_point_yx=None,
                             goal_image=frame,
-                            max_ticks=s3_motion_t,
-                            metadata={"target_label": s3_motion_cmd, "motion": s3_motion_cmd},
+                            max_ticks=nxt.ticks,
+                            metadata={"target_label": nxt.command, "motion": nxt.command},
                         )
                         agent.set_goal(motion_goal)
                         subtask_switches += 1
                         active_subtask_id = "explore_for"
-                        active_target_label = s3_motion_cmd
+                        active_target_label = nxt.command
                         active_interaction = "approach"
                         subtask_start_tick = tick
                         subtask_start_inv = dict(cur_inv_counts)
-                        s3_motion_phase_end_tick = tick + s3_motion_t
-                        s3_motion_then_ground = s3_mode == "motion_then_ground"
+                        s3_active_step_mode = "motion"
+                        s3_step_end_tick = tick + nxt.ticks
                         detector.reset_subtask(
                             tick=tick,
                             subtask_id="explore_for",
-                            budget_ticks=s3_motion_t + 20,
+                            budget_ticks=nxt.ticks + 20,
                             initial_inventory=subtask_start_inv,
                             has_target_mask=False,
                             subtask_spec=get_subtask("explore_for"),
-                            target_label=s3_motion_cmd,
-                            target_hint=s3_dec.target_hint,
+                            target_label=nxt.command,
+                            target_hint=nxt.target_hint,
                         )
                         with bridge.lock:
                             bridge.subtask_start_tick = tick
@@ -926,57 +1024,22 @@ def main() -> None:
                                 "type": "switch",
                                 "subtask": "explore_for",
                                 "interaction": "motion",
-                                "target": s3_motion_cmd,
+                                "target": nxt.command,
                                 "pt": None,
                                 "box": None,
                                 "mask_pct": 0.0,
                                 "reproj_3d": False,
                                 "s1_active": getattr(agent, "active_backend", backend_name),
-                                "s3_mode": s3_mode,
+                                "s3_chunk_remaining": len(s3_plan_queue),
                             })
                         print(
-                            f"[s3-motion @ tick {tick}] mode={s3_mode} cmd={s3_motion_cmd!r} for {s3_motion_t}t -> then directive={s3_dec.tactical_directive!r}",
+                            f"[s3-chunk @ tick {tick}] advance -> motion={nxt.command!r} ({nxt.ticks}t) | queued={len(s3_plan_queue)}",
                             flush=True,
                         )
                     else:
-                        s3_motion_phase_end_tick = -1
-                        s3_motion_then_ground = False
-                        # Wake S2 on tool execution, first non-empty directive/hint, or target class change
-                        if should_wake_s2_on_s3(
-                            prev_dir,
-                            prev_hint,
-                            s3_dec.tactical_directive,
-                            s3_dec.target_hint,
-                            any_tool_ok=any_tool_ok,
-                        ):
-                            bridge.update_snapshot(
-                                tick,
-                                frame,
-                                cur_inv_summary,
-                                pose=cur_pose,
-                                craftable_text=_format_craftable(),
-                                proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
-                            )
-                            s3_gen = bridge.request_replan(tick, "s3_directive_update")
-                            if should_pause_on_trigger("s3_directive_update", pause_on_replan, soft_replan_no_pause):
-                                waiting_for_handoff_replan = True
-                                waiting_gen = s3_gen
-                                replan_wait_start_tick = tick
-
-            # Transition from S3 Motion_policy phase -> OpenHA grounding (ROCKET-3) when motion_ticks elapse
-            # OR early when digging down clears >=4 dirt or hits >=1 cobblestone (avoids digging into deep caves)
-            if s3_motion_phase_end_tick >= 0:
-                dig_done = False
-                if "down" in (active_target_label or "").lower():
-                    dirt_gained = cur_inv_counts.get("dirt", 0) - subtask_start_inv.get("dirt", 0)
-                    cobble_gained = cur_inv_counts.get("cobblestone", 0) - subtask_start_inv.get("cobblestone", 0)
-                    if dirt_gained >= 4 or cobble_gained >= 1:
-                        dig_done = True
-                if tick >= s3_motion_phase_end_tick or dig_done:
-                    was_then_ground = s3_motion_then_ground
-                    s3_motion_phase_end_tick = -1
-                    s3_motion_then_ground = False
-                    if was_then_ground:
+                        bridge.set_directive(nxt.command, nxt.target_hint)
+                        s3_active_step_mode = "grounding"
+                        s3_step_end_tick = tick + nxt.ticks
                         bridge.update_snapshot(
                             tick,
                             frame,
@@ -985,13 +1048,27 @@ def main() -> None:
                             craftable_text=_format_craftable(),
                             proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                         )
-                        reason_done = "dig_exposed_stone" if dig_done else "motion_phase_done"
-                        bridge.request_replan(tick, reason_done)
-                        print(f"[s3-motion @ tick {tick}] {reason_done} -> waking OpenHA grounding", flush=True)
+                        bridge.request_replan(tick, "s3_chunk_grounding")
+                        print(
+                            f"[s3-chunk @ tick {tick}] advance -> grounding={nxt.command!r} hint={nxt.target_hint!r} ({nxt.ticks}t) | queued={len(s3_plan_queue)}",
+                            flush=True,
+                        )
+                elif finished_mode == "motion":
+                    # Chunk ended on a motion step -> hand off cleanly to OpenHA grounding
+                    bridge.update_snapshot(
+                        tick,
+                        frame,
+                        cur_inv_summary,
+                        pose=cur_pose,
+                        craftable_text=_format_craftable(),
+                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                    )
+                    bridge.request_replan(tick, "motion_phase_done")
+                    print(f"[s3-chunk @ tick {tick}] motion step complete -> waking OpenHA grounding", flush=True)
 
-            # Consume any new System 2 decision (non-blocking; suppressed during active S3 motion phase)
+            # Consume any new System 2 decision (non-blocking; suppressed during active S3 motion step)
             dec_item = bridge.consume_decision()
-            if dec_item is not None and s3_motion_phase_end_tick >= 0 and tick < s3_motion_phase_end_tick:
+            if dec_item is not None and s3_active_step_mode == "motion" and tick < s3_step_end_tick:
                 dec_item = None
             if dec_item is not None:
                 dec, dec_frame, dec_pose, dec_gen = dec_item
@@ -1290,6 +1367,37 @@ def main() -> None:
                 if sig.reason == "inventory_gain":
                     stall_reflex.reset()
                     zero_gain_dig_down = 0
+                    consecutive_pose_stalls = 0
+                elif sig.reason == "pose_stall":
+                    consecutive_pose_stalls += 1
+                else:
+                    consecutive_pose_stalls = 0
+
+                # In 3-layer mode, wake S3 directly on hazards or repeated stalls so S3 can adapt
+                if three_layer and sig.reason == "hazard":
+                    bridge.update_snapshot(
+                        tick,
+                        frame,
+                        cur_inv_summary,
+                        policy_ctx,
+                        pose=cur_pose,
+                        craftable_text=_format_craftable(),
+                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        policy_summary=detector.format_policy_summary(policy_ctx),
+                    )
+                    bridge.try_escalate_s3(tick, cooldown_ticks=60, reason="hazard")
+                elif three_layer and consecutive_pose_stalls >= 2:
+                    bridge.update_snapshot(
+                        tick,
+                        frame,
+                        cur_inv_summary,
+                        policy_ctx,
+                        pose=cur_pose,
+                        craftable_text=_format_craftable(),
+                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        policy_summary=detector.format_policy_summary(policy_ctx),
+                    )
+                    bridge.try_escalate_s3(tick, cooldown_ticks=120, reason="repeated_pose_stall")
 
                 # Track consecutive zero-gain dig_down completions to prevent pit-lip air-swing loops
                 dig_unstick_triggered = False
