@@ -37,6 +37,7 @@ from harness.bridge import (
     HarnessBridge,
     StallUnstickReflex,
     check_raw_material_wake,
+    check_s3_wake_on_inv,
     should_pause_on_trigger,
     should_skip_duplicate_s3_tools,
     should_wake_s2_on_s3,
@@ -217,6 +218,7 @@ def s3_worker_loop(
         if frame is None:
             continue
 
+        tool_exec = bridge.execute_tools_sync if (s3.tool_mode == "native_tools" and s3.enable_tools) else None
         decision, meta = s3.decide(
             frame_rgb=frame,
             goal=goal,
@@ -224,9 +226,10 @@ def s3_worker_loop(
             inventory_summary=inv_summary,
             memory_text=memory_text,
             trigger_reason=reason,
-            craftable_text=craftable_text,
+            craftable_text="",
             proprioception_text=proprio_text,
             history_frames=hist_frames if history_frames > 0 else None,
+            tool_executor=tool_exec,
         )
         bridge.post_s3_decision(tick, decision, meta, reason)
         if decision is not None:
@@ -236,9 +239,11 @@ def s3_worker_loop(
             ) or "(empty)"
             step_hints = [st.target_hint for st in resolved_steps if st.target_hint]
             hint_str = step_hints[0] if step_hints else str(getattr(decision, "target_hint", "") or "")
+            watches_str = [(w.item, w.count) for w in (getattr(decision, "wake_on_inv", None) or [])]
+            rounds_str = f" rounds={meta.get('native_tool_rounds')}" if meta.get("tool_mode") == "native_tools" else ""
             print(
                 f"[s3 @ tick {tick}] trigger={reason} chunk=[{chunk_str}] "
-                f"hint={hint_str!r} cmds={decision.fallback_commands} "
+                f"hint={hint_str!r} wake={watches_str} cmds={decision.fallback_commands}{rounds_str} "
                 f"done={decision.goal_complete} ({meta.get('latency_ms')} ms, "
                 f"tok={meta.get('input_tokens')}/{meta.get('output_tokens')}) | {decision.observation}",
                 flush=True,
@@ -430,6 +435,7 @@ def main() -> None:
     parser.add_argument("--local-s2-history", type=int, default=None, help="Override OpenHA local S2 multi-turn history length")
     parser.add_argument("--s3-history-frames", type=int, default=None, help="Number of rolling past frames sent to S3 (0 = current only)")
     parser.add_argument("--s3-history-interval", type=int, default=None, help="Tick interval between S3 rolling history frames (e.g. 30 or 60)")
+    parser.add_argument("--s3-tool-mode", type=str, default=None, choices=["json_batch", "native_tools"], help="S3 inventory tool mode (json_batch vs native_tools)")
     parser.add_argument(
         "--init-cmd",
         action="append",
@@ -540,12 +546,14 @@ def main() -> None:
                 f"3-layer mode enabled, but local llama-server is not healthy at {local_url}/health. "
                 f"Start it first with scripts/start_local_s2.sh."
             )
+        s3_tool_mode = str(args.s3_tool_mode or s2_cfg.get("tool_mode", "json_batch")).strip().lower()
         s3 = StrategicSystem3Orchestrator(
             model=str(s2_cfg["model"]),
             media_resolution=str(s2_cfg.get("media_resolution", "medium")),
             thinking_level=str(s2_cfg.get("thinking_level", "minimal")),
             frame_max_dim=int(s2_cfg.get("frame_max_dim", 512)),
             enable_tools=not args.no_tools,
+            tool_mode=s3_tool_mode,
         )
     else:
         s2 = SpatialSystem2Orchestrator(
@@ -800,6 +808,7 @@ def main() -> None:
     waiting_gen = init_gen if waiting_for_handoff_replan else 0
     replan_wait_start_tick = 0
     s3_plan_queue: list[StrategicStep] = []
+    s3_inv_watches: list[tuple[str, int]] = []
     s3_active_step_mode: str = ""
     s3_step_end_tick: int = -1
     waiting_for_s3_after_motion: bool = False
@@ -842,32 +851,55 @@ def main() -> None:
 
             # Consume any new System 3 strategic decision (non-blocking, 3-layer mode only)
             if three_layer:
-                cur_craftable_cmds = set(env.list_available_tools()) if crafting_memory else set()
-                cur_craftable_str = _format_craftable()
-                milestone_gained = any(
-                    cur_inv_counts.get(item, 0) > last_s3_inv_counts.get(item, 0)
-                    for item in s3_milestone_items
-                )
-                newly_unlocked_craft = bool(cur_craftable_cmds - last_s3_craftable_cmds)
-                raw_wake_key = check_raw_material_wake(cur_inv_counts, raw_wake_last_ticks, tick, debounce_ticks=120)
-                if raw_wake_key is not None or ((milestone_gained or newly_unlocked_craft) and (tick - last_s3_inv_trigger_tick) >= 60):
-                    last_s3_inv_counts = dict(cur_inv_counts)
-                    last_s3_craftable_cmds = set(cur_craftable_cmds)
-                    last_s3_inv_trigger_tick = tick
-                    bridge.update_snapshot(
-                        tick,
-                        frame,
-                        cur_inv_summary,
-                        pose=cur_pose,
-                        craftable_text=cur_craftable_str,
-                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
-                    )
-                    wake_reason = "craftable_ready" if (raw_wake_key is not None or newly_unlocked_craft) else "milestone_gain"
-                    bridge.request_s3_replan(tick, wake_reason)
+                # Service any synchronous native-tool execution request from S3 on the main sim thread
+                tool_req = bridge.poll_tool_request()
+                if tool_req is not None:
+                    req_cmds, req_done, req_box = tool_req
+                    req_results: list[dict[str, Any]] = []
+                    for cmd in req_cmds:
+                        if args.no_tools:
+                            ok, msg = False, "tools disabled"
+                        else:
+                            ok, msg = env.execute_tool(cmd)
+                            tool_calls += 1
+                        cur_inv_counts = env.inventory_counts()
+                        cur_inv_summary = env.inventory_summary()
+                        req_results.append({"cmd": cmd, "ok": ok, "msg": msg})
+                        with bridge.lock:
+                            if crafting_memory:
+                                memory.add_tool_result(tick, cmd, ok, msg)
+                            memory.plan_state.record_tool_outcome(cmd, ok, msg)
+                            memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
+                            bridge.events.append({"tick": tick, "type": "tool", "cmd": cmd, "ok": ok, "msg": msg, "native": True})
+                        print(f"[s3-native-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
+                    held_now = env.held_item() if hasattr(env, "held_item") else "unknown"
+                    req_box.update({"results": req_results, "inventory": cur_inv_summary, "held": held_now})
+                    req_done.set()
+
+                # S3-declared inventory wake monitors (replaces hardcoded Minecraft milestone/craftable heuristics)
+                if s3_inv_watches:
+                    matched_watch = check_s3_wake_on_inv(s3_inv_watches, cur_inv_counts)
+                    if matched_watch is not None:
+                        s3_inv_watches = []
+                        bridge.update_snapshot(
+                            tick,
+                            frame,
+                            cur_inv_summary,
+                            pose=cur_pose,
+                            craftable_text="",
+                            proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        )
+                        bridge.request_s3_replan(tick, f"wake_on_inv:{matched_watch}")
+                        print(f"[s3-watch @ tick {tick}] reached {matched_watch} -> waking S3", flush=True)
 
                 s3_dec = bridge.consume_s3_decision()
                 if s3_dec is not None:
                     waiting_for_s3_after_motion = False
+                    s3_inv_watches = [
+                        (w.item, int(w.count))
+                        for w in (getattr(s3_dec, "wake_on_inv", None) or [])
+                        if getattr(w, "item", "") and int(getattr(w, "count", 0) or 0) > 0
+                    ]
                     prev_dir, prev_hint = bridge.get_directive()
                     new_steps = resolve_plan_steps(s3_dec)
                     first_ground = next((st for st in new_steps if st.mode == "grounding"), None)
@@ -887,6 +919,7 @@ def main() -> None:
                         memory.plan_state.set_phase(primary_dir, primary_hint)
                         memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
                     any_tool_ok = False
+                    any_tool_failed = False
                     if s3_dec.fallback_commands and not args.no_tools:
                         if should_skip_duplicate_s3_tools(tick, last_s3_tool_tick, cooldown_ticks=20):
                             with bridge.lock:
@@ -906,6 +939,8 @@ def main() -> None:
                                 tool_calls += 1
                                 if ok:
                                     any_tool_ok = True
+                                else:
+                                    any_tool_failed = True
                                 cur_inv_counts = env.inventory_counts()
                                 cur_inv_summary = env.inventory_summary()
                                 with bridge.lock:
@@ -917,9 +952,19 @@ def main() -> None:
                                 print(f"[s3-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
                             last_s3_tool_tick = tick
                             last_s3_inv_counts = dict(cur_inv_counts)
-                            last_s3_craftable_cmds = set(env.list_available_tools()) if crafting_memory else set()
                             last_s3_inv_trigger_tick = tick
-                    if s3_dec.goal_complete:
+                    if any_tool_failed:
+                        bridge.update_snapshot(
+                            tick,
+                            frame,
+                            cur_inv_summary,
+                            pose=cur_pose,
+                            craftable_text="",
+                            proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        )
+                        bridge.request_s3_replan(tick, "tool_failed")
+                        print(f"[s3-tool @ tick {tick}] tool batch had failure -> waking S3 (tool_failed)", flush=True)
+                    elif s3_dec.goal_complete:
                         goal_completed = True
                         with bridge.lock:
                             bridge.events.append({

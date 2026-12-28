@@ -94,6 +94,41 @@ _RAW_LOG_KEYS: tuple[str, ...] = (
 )
 
 
+_RAW_PLANK_KEYS: tuple[str, ...] = (
+    "oak_planks",
+    "birch_planks",
+    "spruce_planks",
+    "jungle_planks",
+    "acacia_planks",
+    "dark_oak_planks",
+)
+
+
+def check_s3_wake_on_inv(
+    watches: list[tuple[str, int]],
+    inv_counts: dict[str, int],
+) -> str | None:
+    """Return the first ``item>=count`` watch satisfied by ``inv_counts``, or ``None``.
+
+    Supports ``#logs`` (sum of all wood log types), ``#planks`` (sum of all plank
+    types), and exact item names (e.g. ``cobblestone``, ``oak_log``).
+    """
+    for raw_item, raw_target in watches:
+        item = (raw_item or "").strip().lower()
+        target = int(raw_target or 0)
+        if not item or target <= 0:
+            continue
+        if item in ("#logs", "logs", "log", "wood_log"):
+            have = sum(inv_counts.get(k, 0) for k in _RAW_LOG_KEYS)
+        elif item in ("#planks", "planks"):
+            have = sum(inv_counts.get(k, 0) for k in _RAW_PLANK_KEYS)
+        else:
+            have = int(inv_counts.get(item, 0))
+        if have >= target:
+            return f"{item}>={target}"
+    return None
+
+
 def check_raw_material_wake(
     inv_counts: dict[str, int],
     last_wake_ticks: dict[str, int],
@@ -167,6 +202,7 @@ class HarnessBridge:
 
         self.pending_decision: tuple[Any, np.ndarray, CameraPose | None, int] | None = None
         self.pending_s3_decision: Any | None = None
+        self._pending_tool_req: tuple[list[str], threading.Event, dict[str, Any]] | None = None
         self.events: list[dict[str, Any]] = []
 
     def update_snapshot(
@@ -380,3 +416,29 @@ class HarnessBridge:
             dec = self.pending_s3_decision
             self.pending_s3_decision = None
             return dec
+
+    def execute_tools_sync(self, commands: list[str], timeout_sec: float = 10.0) -> dict[str, Any]:
+        """Request synchronous tool execution on the main simulator thread (for S3 native tools)."""
+        cmds = [str(c).strip() for c in (commands or []) if isinstance(c, str) and str(c).strip()][:8]
+        if not cmds:
+            with self.lock:
+                return {"results": [], "inventory": self.latest_inv_summary, "held": "unknown"}
+        done_evt = threading.Event()
+        result_box: dict[str, Any] = {}
+        with self.lock:
+            self._pending_tool_req = (cmds, done_evt, result_box)
+        deadline = threading.Event()
+        # Wait in short slices so stop_event interrupts cleanly
+        waited = 0.0
+        while waited < timeout_sec and not self.stop_event.is_set():
+            if done_evt.wait(timeout=0.05):
+                return result_box
+            waited += 0.05
+        return {"results": [{"cmd": c, "ok": False, "msg": "timeout_or_stopped"} for c in cmds], "inventory": self.latest_inv_summary, "held": "unknown"}
+
+    def poll_tool_request(self) -> tuple[list[str], threading.Event, dict[str, Any]] | None:
+        """Pop any pending main-thread tool execution request (non-blocking)."""
+        with self.lock:
+            req = self._pending_tool_req
+            self._pending_tool_req = None
+            return req

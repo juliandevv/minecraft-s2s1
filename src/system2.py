@@ -573,6 +573,19 @@ class StrategicStep(BaseModel):
     )
 
 
+class InventoryWatch(BaseModel):
+    """S3-declared inventory threshold that wakes S3 as soon as reached."""
+
+    item: str = Field(
+        description="Exact item ID (e.g. 'cobblestone', 'oak_log') or tag ('#logs', '#planks')."
+    )
+    count: int = Field(
+        ge=1,
+        le=64,
+        description="Minimum total count in inventory that triggers an immediate S3 wake.",
+    )
+
+
 class StrategicSystem3Decision(BaseModel):
     """Cloud System 3 strategic planner decision for the 3-layer S3 -> S2 -> S1 split."""
 
@@ -586,17 +599,27 @@ class StrategicSystem3Decision(BaseModel):
             "(superseded when a fresh S3 update arrives)."
         ),
     )
+    wake_on_inv: list[InventoryWatch] = Field(
+        default_factory=list,
+        description=(
+            "Optional 0-3 inventory thresholds to wake S3 immediately once reached "
+            "(e.g. [{'item': '#logs', 'count': 3}] or [{'item': 'cobblestone', 'count': 8}]). "
+            "Use this to own your own milestone wakes instead of waiting for periodic polls."
+        ),
+    )
     fallback_commands: list[str] = Field(
         default_factory=list,
         description=(
             "Optional ordered list (0-8) of deterministic crafting/equip commands executed synchronously "
-            "BEFORE plan_steps[0] (e.g. ['craft:planks', 'craft:planks', 'craft:planks', "
-            "'craft:crafting_table', 'craft:sticks', 'craft:wooden_pickaxe', 'equip:wooden_pickaxe'])."
+            "BEFORE plan_steps[0] (used in json_batch mode; leave empty in native_tools mode)."
         ),
     )
     goal_complete: bool = Field(
         default=False,
-        description="True only when all parts of the overall objective are verified complete in inventory.",
+        description=(
+            "True ONLY when EVERY required item in the objective is verified present in Ground-truth inventory "
+            "(never set optimistically before confirming crafts succeeded)."
+        ),
     )
 
 
@@ -666,6 +689,7 @@ class StrategicSystem3Orchestrator:
         thinking_level: str = "minimal",
         frame_max_dim: int = 512,
         enable_tools: bool = True,
+        tool_mode: str = "json_batch",
         env_file: str | None = ".env",
     ) -> None:
         if env_file and os.path.exists(env_file):
@@ -682,6 +706,7 @@ class StrategicSystem3Orchestrator:
         self.thinking_level = thinking_level.upper()
         self.frame_max_dim = frame_max_dim
         self.enable_tools = enable_tools
+        self.tool_mode = str(tool_mode or "json_batch").strip().lower()
         self.stats = System2Stats()
         self.backoff_until = 0.0
         self._consecutive_429 = 0
@@ -714,6 +739,84 @@ class StrategicSystem3Orchestrator:
 
         return types.GenerateContentConfig(**kwargs)
 
+    def _build_native_tools_config(self) -> Any:
+        from google.genai import types
+
+        res_map = {
+            "LOW": "MEDIA_RESOLUTION_LOW",
+            "MEDIUM": "MEDIA_RESOLUTION_MEDIUM",
+            "HIGH": "MEDIA_RESOLUTION_HIGH",
+        }
+        step_schema = {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["grounding", "motion"]},
+                "command": {"type": "string"},
+                "target_hint": {"type": "string"},
+                "ticks": {"type": "integer"},
+            },
+            "required": ["mode", "command", "ticks"],
+        }
+        watch_schema = {
+            "type": "object",
+            "properties": {
+                "item": {"type": "string"},
+                "count": {"type": "integer"},
+            },
+            "required": ["item", "count"],
+        }
+        fn_tools = types.FunctionDeclaration(
+            name="execute_inventory_tools",
+            description=(
+                "Execute 1-8 deterministic crafting/smelting/equipping commands immediately on the body "
+                "and return per-command success/error plus the updated inventory and held item."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": f"Ordered list of commands from: {ALLOWED_FALLBACK_HELP}",
+                    }
+                },
+                "required": ["commands"],
+            },
+        )
+        fn_submit = types.FunctionDeclaration(
+            name="submit_decision",
+            description="Submit the final strategic decision (plan_steps, wake_on_inv, goal_complete) for this turn.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "observation": {"type": "string"},
+                    "plan_steps": {"type": "array", "items": step_schema},
+                    "wake_on_inv": {"type": "array", "items": watch_schema},
+                    "goal_complete": {"type": "boolean"},
+                },
+                "required": ["observation", "plan_steps", "goal_complete"],
+            },
+        )
+        kwargs: dict[str, Any] = {
+            "tools": [types.Tool(function_declarations=[fn_tools, fn_submit])],
+            "tool_config": types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(mode="ANY")
+            ),
+            "temperature": 0.2,
+        }
+        res_name = res_map.get(self.media_resolution)
+        if res_name and hasattr(types, "MediaResolution"):
+            kwargs["media_resolution"] = getattr(types.MediaResolution, res_name, res_name)
+        if hasattr(types, "ThinkingConfig"):
+            if "2.5" in self.model:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            else:
+                try:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=self.thinking_level)
+                except Exception:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        return types.GenerateContentConfig(**kwargs)
+
     def _build_prompt(
         self,
         goal: str,
@@ -725,12 +828,43 @@ class StrategicSystem3Orchestrator:
         proprioception_text: str = "",
         has_history_frames: bool = False,
     ) -> str:
-        tool_section = (
-            f"Allowed deterministic commands for fallback_commands (can chain multiple in order, e.g. craft planks -> sticks -> table -> pickaxe -> equip):\n"
-            f"{ALLOWED_FALLBACK_HELP}\n"
-            if self.enable_tools
-            else "Always return fallback_commands=[].\n"
-        )
+        is_native = self.tool_mode == "native_tools" and self.enable_tools
+        if not self.enable_tools:
+            tool_interface_line = "(a) no inventory tools are enabled (leave `fallback_commands=[]`), and\n"
+            tool_section = "Always return fallback_commands=[].\n"
+            tool_spec_line = ""
+        elif is_native:
+            tool_interface_line = (
+                "(a) `execute_inventory_tools(commands)`: call this tool to run crafting/smelting/equipping "
+                "immediately and inspect the exact results + updated inventory before submitting your plan, and\n"
+            )
+            tool_section = f"Allowed commands for `execute_inventory_tools`: {ALLOWED_FALLBACK_HELP}\n"
+            tool_spec_line = (
+                "- **Inventory tools (`execute_inventory_tools`)**:\n"
+                "  * Call `execute_inventory_tools(commands)` whenever you want to craft, smelt, or equip. You will "
+                "immediately see per-command OK/FAIL and the updated inventory + `held` item, so you can fix any "
+                "missing intermediate (e.g. sticks) and verify completion before calling `submit_decision`.\n"
+                "  * Recipes: `craft:planks` (1 log -> 4 planks), `craft:sticks` (2 planks -> 4 sticks), "
+                "`craft:crafting_table` (4 planks), `craft:wooden_pickaxe` (3 planks + 2 sticks, needs table), "
+                "`craft:stone_pickaxe` (3 cobblestone + 2 sticks, needs table), `craft:stone_sword` (2 cobblestone + "
+                "1 stick, needs table), `craft:furnace` (8 cobblestone, needs table), `craft:torch` (1 coal + 1 stick). "
+                "Crafting does NOT auto-equip — include `equip:<item>` in the batch when you want to hold it.\n"
+            )
+        else:
+            tool_interface_line = (
+                "(a) `fallback_commands`: 0-8 synchronous crafting/equipping commands executed IMMEDIATELY before "
+                "`plan_steps[0]` (if any command fails, the body wakes you with `tool_failed` and will NOT exit on `goal_complete`), and\n"
+            )
+            tool_section = f"Allowed commands for `fallback_commands`: {ALLOWED_FALLBACK_HELP}\n"
+            tool_spec_line = (
+                "- **Inventory tools (`fallback_commands`)**:\n"
+                "  * Execute synchronously before `plan_steps[0]`. Recipes: `craft:planks` (1 log -> 4 planks), "
+                "`craft:sticks` (2 planks -> 4 sticks), `craft:crafting_table` (4 planks), `craft:wooden_pickaxe` "
+                "(3 planks + 2 sticks, needs table), `craft:stone_pickaxe` (3 cobblestone + 2 sticks, needs table), "
+                "`craft:stone_sword` (2 cobblestone + 1 stick, needs table), `craft:furnace` (8 cobblestone, needs table), "
+                "`craft:torch` (1 coal + 1 stick). Crafting does NOT auto-equip — include `equip:<item>` in the same batch.\n"
+            )
+
         craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
         proprio_line = f"Proprioception: {proprioception_text}\n" if proprioception_text else ""
         history_line = (
@@ -739,16 +873,25 @@ class StrategicSystem3Orchestrator:
             if has_history_frames
             else ""
         )
+        output_closing = (
+            "Call `execute_inventory_tools` if you need to craft/equip now, or call `submit_decision` with your final plan."
+            if is_native
+            else "Return valid JSON matching the schema."
+        )
         return (
             f"You are System 3, the high-level strategic player for a Minecraft survival agent.\n"
             f"{history_line}"
-            f"You do not press raw keys directly. You control your body by emitting:\n"
-            f"(a) `fallback_commands`: 0-8 synchronous crafting/equipping commands executed IMMEDIATELY before `plan_steps[0]`, and\n"
-            f"(b) `plan_steps`: an ordered receding-horizon chunk of 1-3 CraftJarvis steps for your lower layers.\n\n"
+            f"You own long-horizon planning, crafting/equipping, milestone wake thresholds, and goal completion. "
+            f"You control your body by emitting:\n"
+            f"{tool_interface_line}"
+            f"(b) `plan_steps`: an ordered receding-horizon chunk of 1-3 CraftJarvis steps for your lower layers, and\n"
+            f"(c) `wake_on_inv`: optional inventory thresholds (e.g. `#logs >= 3`, `cobblestone >= 13`) to wake you immediately when reached.\n\n"
             f"## Body Spec (Timing, Coordinates & Lower Layers)\n"
-            f"- **Async timing**: Your calls take ~3-4 s (60-80 ticks; 20 ticks = 1 s). A fresh S3 reply replaces any "
+            f"- **Async timing & wakes**: Your calls take ~2.5-4 s (50-80 ticks; 20 ticks = 1 s). A fresh S3 reply replaces "
             f"remaining steps from the previous chunk. If a `motion`-only chunk finishes before your next reply arrives, "
-            f"the body **holds still (no-op)** and wakes you (`motion_chunk_done`) to re-observe.\n"
+            f"the body **holds still (no-op)** and wakes you (`motion_chunk_done`). The body ONLY wakes you on: periodic "
+            f"polls, `motion_chunk_done`, `hazard`, `repeated_pose_stall`, `target_not_visible`, `tool_failed`, and your "
+            f"own `wake_on_inv` thresholds — so set `wake_on_inv` whenever you want an immediate wake on a gathering milestone.\n"
             f"- **Pose & hand**: `pitch=0deg` is level horizon, `+90deg` is straight down, `-90deg` is straight up; "
             f"`yaw` increases turning right and decreases turning left; `y` is altitude in blocks; `held` is the item "
             f"currently in your active hand (`empty_hand` if empty).\n"
@@ -768,23 +911,21 @@ class StrategicSystem3Orchestrator:
             f"  * Never repeat a token inside one command — `ticks` controls duration/magnitude. Camera turns slew at "
             f"**~4-6 deg/tick (~80-120 deg/s)**, so `10-20` ticks changes pitch/yaw by ~50-100 deg.\n"
             f"  * Open-loop: does not visually track targets or check obstacles while running. `place/use` places "
-            f"whatever block is currently in `held` (equip a placeable block via `fallback_commands` first); mining "
-            f"harder blocks requires equipping the appropriate tool first.\n"
-            f"- **`fallback_commands` (synchronous tools)**:\n"
-            f"  * `craft:planks` converts 1 log -> 4 planks per call (never emit more calls than available logs). "
-            f"Crafting does NOT auto-equip — include `equip:<item>` in the same batch when you want to hold it.\n\n"
+            f"whatever block is currently in `held` (equip a placeable block first); mining harder blocks requires "
+            f"equipping the appropriate tool first.\n"
+            f"{tool_spec_line}\n"
             f"## General Survival Principles\n"
-            f"1. **Tech tree & focus**: Gather enough raw materials before crafting intermediates, batch full "
-            f"craft+equip chains in dependency order, never duplicate single-instance tools/stations already owned, "
-            f"never repeat failed commands without inventory change, and stay focused on the next unmet goal stage.\n"
+            f"1. **Tech tree & focus**: Plan exact material budgets before crafting intermediates, batch craft+equip "
+            f"chains in dependency order, never duplicate single-instance tools/stations already owned, and stay focused "
+            f"on the next unmet goal stage.\n"
             f"2. **Spatial & bodily reasoning**: Use the visual history frames, Proprioception (`held`, `pitch/yaw/y`, "
             f"`hp/water/air`), and the Last Chunk Report (`dPitch/dYaw/dY/dXZ`, `dInv`, S2 grounding feedback) to judge "
             f"what actually happened and adapt your next chunk. Remember standard Minecraft physics (1-block jump limit, "
             f"tool tiers, hazards).\n"
             f"3. **Clean chunks**: Chain 1-3 complementary steps in `plan_steps` (e.g. orient/reposition with `motion`, "
             f"then interact with `grounding`). Never put crafting/equipping in `plan_steps`.\n"
-            f"4. **Completion**: Set `goal_complete=true` (with `fallback_commands=[]`) ONLY when EVERY required item "
-            f"in the objective is verified present in Ground-truth inventory.\n\n"
+            f"4. **Completion**: Set `goal_complete=true` ONLY when EVERY required item in the objective is verified "
+            f"present in Ground-truth inventory (never set optimistically before confirming crafts succeeded).\n\n"
             f"## Current State\n"
             f"Overall objective: {goal}\n"
             f"Trigger: {trigger_reason}\n"
@@ -794,7 +935,7 @@ class StrategicSystem3Orchestrator:
             f"{proprio_line}"
             f"{memory_text}\n\n"
             f"{tool_section}"
-            f"Return valid JSON matching the schema."
+            f"{output_closing}"
         )
 
     def decide(
@@ -808,6 +949,7 @@ class StrategicSystem3Orchestrator:
         craftable_text: str = "",
         proprioception_text: str = "",
         history_frames: list[tuple[int, np.ndarray, Any]] | None = None,
+        tool_executor: Any | None = None,
     ) -> tuple[StrategicSystem3Decision | None, dict[str, Any]]:
         now = time.monotonic()
         if now < self.backoff_until:
@@ -842,11 +984,87 @@ class StrategicSystem3Orchestrator:
             has_history_frames=has_hist,
         )
         contents.append(prompt)
-        cfg = self._build_config()
+
+        use_native_tools = self.tool_mode == "native_tools" and self.enable_tools and tool_executor is not None
+        cfg = self._build_native_tools_config() if use_native_tools else self._build_config()
 
         self.stats.calls_total += 1
         t0 = time.perf_counter()
         try:
+            if use_native_tools:
+                # Multi-turn native function calling: execute_inventory_tools -> inspect -> submit_decision
+                chat_contents: list[Any] = [types.Content(role="user", parts=[
+                    c if isinstance(c, types.Part) else types.Part.from_text(text=str(c))
+                    for c in contents
+                ])]
+                total_in = 0
+                total_out = 0
+                tool_rounds = 0
+                decision: StrategicSystem3Decision | None = None
+                for _round in range(4):
+                    resp = self.client.models.generate_content(
+                        model=self.model,
+                        contents=chat_contents,
+                        config=cfg,
+                    )
+                    usage = getattr(resp, "usage_metadata", None)
+                    total_in += int(getattr(usage, "prompt_token_count", 0) or 0)
+                    total_out += int(getattr(usage, "candidates_token_count", 0) or 0)
+
+                    fcs = list(getattr(resp, "function_calls", None) or [])
+                    if not fcs:
+                        break
+                    # Append model's function-call turn verbatim (preserves thought_signature)
+                    if resp.candidates and resp.candidates[0].content is not None:
+                        chat_contents.append(resp.candidates[0].content)
+
+                    fn_resp_parts: list[Any] = []
+                    for fc in fcs:
+                        fc_args = dict(fc.args or {})
+                        if fc.name == "submit_decision":
+                            fc_args.setdefault("fallback_commands", [])
+                            decision = StrategicSystem3Decision.model_validate(fc_args)
+                            break
+                        if fc.name == "execute_inventory_tools":
+                            tool_rounds += 1
+                            cmds = [str(x).strip() for x in (fc_args.get("commands") or []) if str(x).strip()][:8]
+                            tool_res = tool_executor(cmds)
+                            fn_resp_parts.append(
+                                types.Part.from_function_response(
+                                    name="execute_inventory_tools",
+                                    response=tool_res,
+                                )
+                            )
+                        else:
+                            fn_resp_parts.append(
+                                types.Part.from_function_response(
+                                    name=fc.name,
+                                    response={"error": f"Unknown tool {fc.name}"},
+                                )
+                            )
+                    if decision is not None:
+                        break
+                    if fn_resp_parts:
+                        chat_contents.append(types.Content(role="user", parts=fn_resp_parts))
+
+                dt_ms = (time.perf_counter() - t0) * 1e3
+                self.stats.latencies_ms.append(dt_ms)
+                self.stats.input_tokens += total_in
+                self.stats.output_tokens += total_out
+                if decision is None:
+                    raise RuntimeError("Native tools S3 loop ended without submit_decision")
+                decision.fallback_commands = []
+                self.stats.calls_ok += 1
+                self._consecutive_429 = 0
+                return decision, {
+                    "latency_ms": round(dt_ms, 1),
+                    "input_tokens": total_in,
+                    "output_tokens": total_out,
+                    "jpeg_bytes": len(jpeg_bytes),
+                    "tool_mode": "native_tools",
+                    "native_tool_rounds": tool_rounds,
+                }
+
             resp = self.client.models.generate_content(
                 model=self.model,
                 contents=contents,
@@ -877,6 +1095,7 @@ class StrategicSystem3Orchestrator:
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "jpeg_bytes": len(jpeg_bytes),
+                "tool_mode": "json_batch",
             }
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1e3

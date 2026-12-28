@@ -1260,7 +1260,10 @@ class TestWave45ControlUpgrades(unittest.TestCase):
 
             # Clean schema: no legacy duplicate motor fields on StrategicSystem3Decision
             schema_fields = set(StrategicSystem3Decision.model_fields.keys())
-            self.assertEqual(schema_fields, {"observation", "plan_steps", "fallback_commands", "goal_complete"})
+            self.assertEqual(
+                schema_fields,
+                {"observation", "plan_steps", "wake_on_inv", "fallback_commands", "goal_complete"},
+            )
 
             # Multi-step receding-horizon action chunk (capped at 3 steps + deduplicated motion tokens)
             chunk_dec = StrategicSystem3Decision(
@@ -1282,6 +1285,7 @@ class TestWave45ControlUpgrades(unittest.TestCase):
             # General body spec v3 prompt: no hardcoded stone dig-down or pit-escape macros
             dummy_s3 = StrategicSystem3Orchestrator.__new__(StrategicSystem3Orchestrator)
             dummy_s3.enable_tools = True
+            dummy_s3.tool_mode = "json_batch"
             prompt = dummy_s3._build_prompt(
                 goal="Craft a stone_pickaxe",
                 current_directive="",
@@ -1399,6 +1403,47 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         )
         self.assertEqual(bridge.consecutive_s2_grounding_misses, 0)
         self.assertEqual(mem.last_chunk_report.s2_grounded.get("stone"), 1)
+
+    def test_m6h_wake_on_inv_and_bridge_tool_rpc(self) -> None:
+        import threading
+        from harness.bridge import check_s3_wake_on_inv
+
+        # 1. S3-declared wake_on_inv watches (#logs, #planks, exact item)
+        self.assertIsNone(check_s3_wake_on_inv([("#logs", 3)], {"oak_log": 1, "birch_log": 1}))
+        self.assertEqual(
+            check_s3_wake_on_inv([("#logs", 3)], {"oak_log": 2, "birch_log": 1}),
+            "#logs>=3",
+        )
+        self.assertEqual(
+            check_s3_wake_on_inv([("cobblestone", 8)], {"cobblestone": 9, "oak_log": 5}),
+            "cobblestone>=8",
+        )
+        self.assertIsNone(check_s3_wake_on_inv([("cobblestone", 8)], {"oak_log": 10}))
+
+        # 2. Thread-safe main-thread tool RPC on HarnessBridge (used by native_tools mode)
+        bridge = HarnessBridge(memory=StructuredMemory())
+        out_box: dict[str, object] = {}
+
+        def _worker() -> None:
+            out_box["res"] = bridge.execute_tools_sync(["craft:planks", "equip:wooden_pickaxe"], timeout_sec=2.0)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        req = None
+        for _ in range(50):
+            req = bridge.poll_tool_request()
+            if req is not None:
+                break
+            import time
+            time.sleep(0.01)
+        self.assertIsNotNone(req)
+        assert req is not None
+        cmds, done_evt, res_box = req
+        self.assertEqual(cmds, ["craft:planks", "equip:wooden_pickaxe"])
+        res_box.update({"results": [{"cmd": "craft:planks", "ok": True, "msg": "ok"}], "inventory": "oak_planks: 4", "held": "wooden_pickaxe"})
+        done_evt.set()
+        t.join(timeout=2.0)
+        self.assertEqual(out_box["res"]["held"], "wooden_pickaxe")  # type: ignore[index]
 
 
 if __name__ == "__main__":
