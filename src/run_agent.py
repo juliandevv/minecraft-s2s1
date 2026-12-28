@@ -180,6 +180,7 @@ def s3_worker_loop(
     s3: StrategicSystem3Orchestrator,
     goal: str,
     poll_interval_sec: float,
+    history_frames: int = 0,
 ) -> None:
     while not bridge.stop_event.is_set():
         bridge.s3_replan_event.wait(timeout=poll_interval_sec)
@@ -190,13 +191,14 @@ def s3_worker_loop(
         (
             tick,
             frame,
+            hist_frames,
             current_directive,
             inv_summary,
             craftable_text,
             proprio_text,
             memory_text,
             reason,
-        ) = bridge.read_for_s3()
+        ) = bridge.read_for_s3(history_count=history_frames)
         if frame is None:
             continue
 
@@ -209,6 +211,7 @@ def s3_worker_loop(
             trigger_reason=reason,
             craftable_text=craftable_text,
             proprioception_text=proprio_text,
+            history_frames=hist_frames if history_frames > 0 else None,
         )
         bridge.post_s3_decision(tick, decision, meta, reason)
         if decision is not None:
@@ -408,6 +411,8 @@ def main() -> None:
     parser.add_argument("--local-s2-url", type=str, default=None, help="Override local llama-server URL for 3-layer tactical S2")
     parser.add_argument("--local-s2-temp", type=float, default=None, help="Override OpenHA local S2 sampling temperature")
     parser.add_argument("--local-s2-history", type=int, default=None, help="Override OpenHA local S2 multi-turn history length")
+    parser.add_argument("--s3-history-frames", type=int, default=None, help="Number of rolling past frames sent to S3 (0 = current only)")
+    parser.add_argument("--s3-history-interval", type=int, default=None, help="Tick interval between S3 rolling history frames (e.g. 30 or 60)")
     parser.add_argument(
         "--init-cmd",
         action="append",
@@ -647,7 +652,17 @@ def main() -> None:
         subtask_spec=SUBTASK_CATALOG["explore_for"],
     )
 
-    bridge = HarnessBridge(memory=memory)
+    s3_history_frames = (
+        int(s2_cfg.get("s3_history_frames", 0))
+        if args.s3_history_frames is None
+        else max(0, int(args.s3_history_frames))
+    )
+    s3_history_interval = (
+        int(s2_cfg.get("s3_history_interval_ticks", 60))
+        if args.s3_history_interval is None
+        else max(10, int(args.s3_history_interval))
+    )
+    bridge = HarnessBridge(memory=memory, s3_history_interval_ticks=s3_history_interval)
     bridge.events.append({
         "tick": 0,
         "type": "meta",
@@ -702,7 +717,7 @@ def main() -> None:
         )
         s3_worker = threading.Thread(
             target=s3_worker_loop,
-            args=(bridge, s3, args.goal, poll_interval),
+            args=(bridge, s3, args.goal, poll_interval, s3_history_frames),
             daemon=True,
         )
         worker.start()
@@ -1054,7 +1069,8 @@ def main() -> None:
                             flush=True,
                         )
                 elif finished_mode == "motion":
-                    # Chunk ended on a motion step -> hand off cleanly to OpenHA grounding
+                    # Motion-only chunk finished (no trailing grounding step in plan_steps):
+                    # wake S3 to re-observe the outcome rather than waking OpenHA on a stale directive.
                     bridge.update_snapshot(
                         tick,
                         frame,
@@ -1063,8 +1079,8 @@ def main() -> None:
                         craftable_text=_format_craftable(),
                         proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
                     )
-                    bridge.request_replan(tick, "motion_phase_done")
-                    print(f"[s3-chunk @ tick {tick}] motion step complete -> waking OpenHA grounding", flush=True)
+                    bridge.request_s3_replan(tick, "motion_chunk_done")
+                    print(f"[s3-chunk @ tick {tick}] motion-only chunk complete -> waking S3 to re-observe", flush=True)
 
             # Consume any new System 2 decision (non-blocking; suppressed during active S3 motion step)
             dec_item = bridge.consume_decision()

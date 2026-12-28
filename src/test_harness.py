@@ -1287,6 +1287,31 @@ class TestWave45ControlUpgrades(unittest.TestCase):
             self.assertIn("General Minecraft Principles", prompt)
             self.assertIn("hp=20.0/20", prompt)
             self.assertNotIn("CRITICAL FOR STONE", prompt)
+
+            prompt_hist = dummy_s3._build_prompt(
+                goal="Craft a stone_pickaxe",
+                current_directive="",
+                inventory_summary="wooden_pickaxe: 1",
+                craftable_text="(none)",
+                memory_text="PlanState: phase=init",
+                trigger_reason="poll",
+                has_history_frames=True,
+            )
+            self.assertIn("rolling sequence of recent frames", prompt_hist)
+
+            # S3 rolling history buffer sampling at 30t vs 60t intervals
+            f = np.zeros((32, 32, 3), dtype=np.uint8)
+            b30 = HarnessBridge(memory=StructuredMemory(), s3_history_interval_ticks=30)
+            for t in (0, 15, 30, 60, 90):
+                b30.update_snapshot(t, f, "empty", pose=CameraPose(0.0, 64.0, 0.0, float(t), 0.0))
+            _, _, hist30, *_ = b30.read_for_s3(history_count=2)
+            self.assertEqual([age for age, _, _ in hist30], [60, 30])
+
+            b60 = HarnessBridge(memory=StructuredMemory(), s3_history_interval_ticks=60)
+            for t in (0, 30, 60, 90, 120):
+                b60.update_snapshot(t, f, "empty", pose=CameraPose(0.0, 64.0, 0.0, float(t), 0.0))
+            _, _, hist60, *_ = b60.read_for_s3(history_count=2)
+            self.assertEqual([age for age, _, _ in hist60], [120, 60])
         except ModuleNotFoundError:
             pass
 

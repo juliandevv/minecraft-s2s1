@@ -746,6 +746,7 @@ class StrategicSystem3Orchestrator:
         memory_text: str,
         trigger_reason: str,
         proprioception_text: str = "",
+        has_history_frames: bool = False,
     ) -> str:
         tool_section = (
             f"Allowed deterministic commands for fallback_commands (can chain multiple in order, e.g. craft planks -> sticks -> table -> pickaxe -> equip):\n"
@@ -755,8 +756,15 @@ class StrategicSystem3Orchestrator:
         )
         craft_line = f"Craftable right now from inventory: {craftable_text}\n" if craftable_text else ""
         proprio_line = f"Proprioception: {proprioception_text}\n" if proprioception_text else ""
+        history_line = (
+            "Visual window: the images above are a rolling sequence of recent frames (oldest -> newest) "
+            "ending with the CURRENT frame; use them to judge actual movement, camera turns, and whether your last chunk succeeded.\n"
+            if has_history_frames
+            else ""
+        )
         return (
             f"You are System 3, the high-level strategic player for a Minecraft survival agent.\n"
+            f"{history_line}"
             f"You do not press raw keys directly; you play by emitting:\n"
             f"(a) deterministic crafting/equipping `fallback_commands` whenever materials are ready, and\n"
             f"(b) a receding-horizon action chunk `plan_steps` (1-3 ordered steps in CraftJarvis vocabulary) "
@@ -817,6 +825,7 @@ class StrategicSystem3Orchestrator:
         trigger_reason: str = "init",
         craftable_text: str = "",
         proprioception_text: str = "",
+        history_frames: list[tuple[int, np.ndarray, Any]] | None = None,
     ) -> tuple[StrategicSystem3Decision | None, dict[str, Any]]:
         now = time.monotonic()
         if now < self.backoff_until:
@@ -825,6 +834,21 @@ class StrategicSystem3Orchestrator:
         from google.genai import types
 
         jpeg_bytes = downscale_jpeg(frame_rgb, max_dim=self.frame_max_dim)
+        contents: list[Any] = []
+        has_hist = bool(history_frames)
+        if history_frames:
+            for age_ticks, hf, hpose in history_frames:
+                h_bytes = downscale_jpeg(hf, max_dim=256, quality=70)
+                pose_note = (
+                    f", pitch={hpose.pitch:+.0f}deg, yaw={hpose.yaw:+.0f}deg, y={hpose.y:.1f}"
+                    if hpose is not None
+                    else ""
+                )
+                contents.append(f"History frame (T-{age_ticks / 20.0:.1f}s{pose_note}):")
+                contents.append(types.Part.from_bytes(data=h_bytes, mime_type="image/jpeg"))
+            contents.append("CURRENT frame (T-0.0s):")
+        contents.append(types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"))
+
         prompt = self._build_prompt(
             goal=goal,
             current_directive=current_directive,
@@ -833,7 +857,9 @@ class StrategicSystem3Orchestrator:
             memory_text=memory_text,
             trigger_reason=trigger_reason,
             proprioception_text=proprioception_text,
+            has_history_frames=has_hist,
         )
+        contents.append(prompt)
         cfg = self._build_config()
 
         self.stats.calls_total += 1
@@ -841,10 +867,7 @@ class StrategicSystem3Orchestrator:
         try:
             resp = self.client.models.generate_content(
                 model=self.model,
-                contents=[
-                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
-                    prompt,
-                ],
+                contents=contents,
                 config=cfg,
             )
             dt_ms = (time.perf_counter() - t0) * 1e3

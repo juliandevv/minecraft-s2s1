@@ -139,19 +139,21 @@ def should_skip_duplicate_s3_tools(
 class HarnessBridge:
     """Thread-safe bridge between the 20 Hz System 1 loop and async S2/S3 workers."""
 
-    def __init__(self, memory: StructuredMemory) -> None:
+    def __init__(self, memory: StructuredMemory, s3_history_interval_ticks: int = 60) -> None:
         self.lock = threading.Lock()
         self.replan_event = threading.Event()
         self.s3_replan_event = threading.Event()
         self.stop_event = threading.Event()
 
         self.memory = memory
+        self.s3_history_interval_ticks: int = max(10, int(s3_history_interval_ticks))
         self.current_tick: int = 0
         self.subtask_start_tick: int = 0
         self.replan_gen: int = 0
         self.latest_frame: np.ndarray | None = None
         self.latest_pose: CameraPose | None = None
         self.frame_history: list[tuple[int, np.ndarray]] = []
+        self.s3_frame_history: list[tuple[int, np.ndarray, CameraPose | None]] = []
         self.latest_inv_summary: str = "empty"
         self.latest_craftable: str = ""
         self.latest_proprioception: str = ""
@@ -185,6 +187,10 @@ class HarnessBridge:
                 self.frame_history.append((tick, frame.copy()))
                 if len(self.frame_history) > 4:
                     self.frame_history.pop(0)
+            if not self.s3_frame_history or (tick - self.s3_frame_history[-1][0]) >= self.s3_history_interval_ticks:
+                self.s3_frame_history.append((tick, frame.copy(), pose))
+                if len(self.s3_frame_history) > 5:
+                    self.s3_frame_history.pop(0)
             self.latest_inv_summary = inv_summary
             self.latest_craftable = craftable_text
             self.latest_proprioception = proprioception_text
@@ -308,14 +314,27 @@ class HarnessBridge:
             hist = [f.copy() for t, f in self.frame_history if (self.current_tick - t) >= min_age_ticks]
             return hist[-count:] if count > 0 else []
 
-    def read_for_s3(self) -> tuple[int, np.ndarray | None, str, str, str, str, str, str]:
+    def read_for_s3(
+        self,
+        history_count: int = 0,
+    ) -> tuple[int, np.ndarray | None, list[tuple[int, np.ndarray, CameraPose | None]], str, str, str, str, str, str]:
         with self.lock:
             frame = None if self.latest_frame is None else self.latest_frame.copy()
+            hist: list[tuple[int, np.ndarray, CameraPose | None]] = []
+            if history_count > 0:
+                min_age = max(10, self.s3_history_interval_ticks // 2)
+                eligible = [
+                    (self.current_tick - t, f.copy(), p)
+                    for t, f, p in self.s3_frame_history
+                    if (self.current_tick - t) >= min_age
+                ]
+                hist = eligible[-history_count:]
             reason = self.s3_pending_reason
             self.s3_pending_reason = "poll"
             return (
                 self.current_tick,
                 frame,
+                hist,
                 self.current_directive,
                 self.latest_inv_summary,
                 self.latest_craftable,
