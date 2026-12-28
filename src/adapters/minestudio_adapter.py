@@ -17,6 +17,7 @@ from tools import (
     _run_cmd,
     execute_fallback_command,
     format_craftable_summary,
+    get_held_item as _mc_get_held_item,
     inventory_counts as _mc_inventory_counts,
     list_craftable_commands,
     summarize_inventory as _mc_summarize_inventory,
@@ -175,6 +176,7 @@ class MineStudioAdapter:
         self._obs: dict[str, Any] = {}
         self._info: dict[str, Any] = {}
         self._prev_cam_delta = np.zeros(2, dtype=np.float32)
+        self._selected_hotbar_slot: int = 1
 
     def _frame_from_state(self) -> np.ndarray:
         raw = self._info.get("pov")
@@ -185,6 +187,7 @@ class MineStudioAdapter:
     def reset(self) -> EnvStepResult:
         self.masked_counts = {"use": 0, "hotbar": 0, "inventory": 0, "drop": 0}
         self._prev_cam_delta = np.zeros(2, dtype=np.float32)
+        self._selected_hotbar_slot = 1
         self._obs, self._info = self.sim.reset()
         return EnvStepResult(obs=self._obs, frame_rgb=self._frame_from_state())
 
@@ -272,7 +275,26 @@ class MineStudioAdapter:
 
     def execute_tool(self, command: str) -> tuple[bool, str]:
         ok, msg, self._obs, self._info = execute_fallback_command(self.sim, command, self._obs, self._info)
+        if ok:
+            low_cmd = (command or "").strip().lower()
+            if low_cmd.startswith("hotbar:"):
+                try:
+                    self._selected_hotbar_slot = max(1, min(9, int(low_cmd.split(":", 1)[1].strip())))
+                except ValueError:
+                    pass
+            elif low_cmd.startswith("equip:"):
+                for marker in ("hotbar slot ", "hotbar "):
+                    if marker in msg.lower():
+                        tail = msg.lower().split(marker, 1)[1].split()[0]
+                        try:
+                            self._selected_hotbar_slot = max(1, min(9, int(tail)))
+                            break
+                        except ValueError:
+                            pass
         return ok, msg
+
+    def held_item(self) -> str:
+        return _mc_get_held_item(self._info, selected_slot=self._selected_hotbar_slot)
 
     def execute_cmd(self, cmd: str, settle_ticks: int = 3) -> EnvStepResult:
         """Execute a raw Minecraft slash command (e.g. ``--init-cmd`` setup) and settle."""

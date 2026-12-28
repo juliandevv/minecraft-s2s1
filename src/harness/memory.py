@@ -218,6 +218,77 @@ class PlanState:
         return "\n".join(lines)
 
 
+@dataclass
+class ChunkExecutionReport:
+    """Compact telemetry summary of the most recent S3 ``plan_steps`` chunk."""
+
+    start_tick: int
+    steps_planned: list[str] = field(default_factory=list)
+    steps_completed: int = 0
+    end_tick: int = 0
+    end_reason: str = "in_progress"
+    start_pose: CameraPose | None = None
+    end_pose: CameraPose | None = None
+    start_inv: dict[str, int] = field(default_factory=dict)
+    end_inv: dict[str, int] = field(default_factory=dict)
+    s2_grounded: dict[str, int] = field(default_factory=dict)
+    s2_rejected: dict[str, int] = field(default_factory=dict)
+    s2_explore: int = 0
+    vis_sum: float = 0.0
+    vis_count: int = 0
+
+    def record_s2(self, grounded_label: str, *, rejected: bool = False, explored: bool = False) -> None:
+        lbl = (grounded_label or "unknown").strip().lower()
+        if rejected:
+            self.s2_rejected[lbl] = self.s2_rejected.get(lbl, 0) + 1
+        elif explored:
+            self.s2_explore += 1
+        elif lbl:
+            self.s2_grounded[lbl] = self.s2_grounded.get(lbl, 0) + 1
+
+    def record_visibility(self, vis: float | None) -> None:
+        if vis is not None:
+            self.vis_sum += float(vis)
+            self.vis_count += 1
+
+    def to_s3_text(self) -> str:
+        if not self.steps_planned:
+            return "Last chunk: (none yet)"
+        elapsed = max(0, self.end_tick - self.start_tick)
+        plan_s = " -> ".join(self.steps_planned)
+        parts = [f"Last chunk ({elapsed}t, {self.steps_completed}/{len(self.steps_planned)} steps, status={self.end_reason}): [{plan_s}]"]
+
+        # Pose & inventory deltas
+        delta_bits: list[str] = []
+        if self.start_pose is not None and self.end_pose is not None:
+            dp = self.end_pose.pitch - self.start_pose.pitch
+            dyaw = (self.end_pose.yaw - self.start_pose.yaw + 180.0) % 360.0 - 180.0
+            dy = self.end_pose.y - self.start_pose.y
+            dxz = math.hypot(self.end_pose.x - self.start_pose.x, self.end_pose.z - self.start_pose.z)
+            delta_bits.append(f"dPitch={dp:+.0f}deg, dYaw={dyaw:+.0f}deg, dY={dy:+.1f}, dXZ={dxz:.1f}m")
+        inv_changes = [
+            f"{k}:{self.end_inv.get(k, 0) - self.start_inv.get(k, 0):+d}"
+            for k in sorted(set(self.start_inv) | set(self.end_inv))
+            if self.end_inv.get(k, 0) != self.start_inv.get(k, 0)
+        ]
+        delta_bits.append("dInv=" + (", ".join(inv_changes) if inv_changes else "none"))
+        parts.append("  Outcome: " + " | ".join(delta_bits))
+
+        # S2 grounding & ROCKET-3 visibility feedback
+        s2_bits: list[str] = []
+        if self.s2_grounded:
+            s2_bits.append("grounded={" + ", ".join(f"{k}:{v}" for k, v in sorted(self.s2_grounded.items())) + "}")
+        if self.s2_rejected:
+            s2_bits.append("rejected_wrong_class={" + ", ".join(f"{k}:{v}" for k, v in sorted(self.s2_rejected.items())) + "}")
+        if self.s2_explore:
+            s2_bits.append(f"not_visible_explore={self.s2_explore}")
+        if self.vis_count > 0:
+            s2_bits.append(f"mean_vis={self.vis_sum / self.vis_count:.2f}")
+        if s2_bits:
+            parts.append("  S2/S1: " + ", ".join(s2_bits))
+        return "\n".join(parts)
+
+
 class StructuredMemory:
     """Working state + recent subtask outcomes + visual landmark snapshots."""
 
@@ -226,6 +297,7 @@ class StructuredMemory:
         self.landmarks: collections.deque[LandmarkSnapshot] = collections.deque(maxlen=max_landmarks)
         self.tool_history: collections.deque[str] = collections.deque(maxlen=6)
         self.plan_state = PlanState()
+        self.last_chunk_report: ChunkExecutionReport | None = None
         self.working_state: dict[str, Any] = {
             "goal": "",
             "active_subtask": "explore_for",
@@ -297,6 +369,17 @@ class StructuredMemory:
             for lm in self.landmarks:
                 lines.append(f"- {lm.to_line(current_pose=current_pose)}")
 
+        return "\n".join(lines)
+
+    def format_for_s3(self, current_pose: CameraPose | None = None) -> str:
+        """Render high-signal strategic context for S3 (PlanState + Last Chunk Report + tools)."""
+        lines: list[str] = [self.plan_state.format_for_s3(current_pose=current_pose)]
+        if self.last_chunk_report is not None:
+            lines.append(self.last_chunk_report.to_s3_text())
+        if self.tool_history:
+            lines.append("Recent tool calls:")
+            for item in self.tool_history:
+                lines.append(f"- {item}")
         return "\n".join(lines)
 
     def format_compact_for_local_s2(self, max_records: int = 2) -> str:

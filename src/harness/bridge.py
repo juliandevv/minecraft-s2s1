@@ -161,6 +161,7 @@ class HarnessBridge:
         self.pending_reason: str = "init"
         self.s3_pending_reason: str = "init"
         self.last_s3_escalate_tick: int = -10_000
+        self.consecutive_s2_grounding_misses: int = 0
         self.current_directive: str = ""
         self.current_target_hint: str = ""
 
@@ -254,7 +255,24 @@ class HarnessBridge:
             if decision is not None:
                 evt["decision"] = decision.model_dump()
                 self.pending_decision = (decision, source_frame, source_pose, gen)
+                rejected = bool(meta.get("grounding_rejected", False))
+                explored = bool(meta.get("grounding_explored", False))
+                grounded_lbl = str(meta.get("grounded_label") or getattr(decision, "target_label", "") or "")
+                if rejected or explored:
+                    self.consecutive_s2_grounding_misses += 1
+                elif meta.get("point_yx") is not None:
+                    self.consecutive_s2_grounding_misses = 0
+                if self.memory.last_chunk_report is not None and (
+                    rejected or explored or meta.get("point_yx") is not None
+                ):
+                    self.memory.last_chunk_report.record_s2(
+                        grounded_lbl, rejected=rejected, explored=explored
+                    )
             self.events.append(evt)
+
+    def reset_s2_grounding_misses(self) -> None:
+        with self.lock:
+            self.consecutive_s2_grounding_misses = 0
 
     def consume_decision(self) -> tuple[Any, np.ndarray, CameraPose | None, int] | None:
         with self.lock:
@@ -339,7 +357,7 @@ class HarnessBridge:
                 self.latest_inv_summary,
                 self.latest_craftable,
                 self.latest_proprioception,
-                self.memory.format_for_planner(current_pose=self.latest_pose),
+                self.memory.format_for_s3(current_pose=self.latest_pose),
                 reason,
             )
 

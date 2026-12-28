@@ -142,6 +142,27 @@ def summarize_inventory(info: dict[str, Any], max_items: int = 12) -> str:
     return ", ".join(parts)
 
 
+def get_held_item(info: dict[str, Any], selected_slot: int = 1) -> str:
+    """Return the item currently held in mainhand (or ``'empty_hand'``).
+
+    Checks MineStudio/MineRL ``equipped_items.mainhand`` first, then falls back
+    to the active hotbar slot (1-indexed ``selected_slot`` -> inventory slot ``0..8``).
+    """
+    equipped = info.get("equipped_items")
+    if isinstance(equipped, dict):
+        mainhand = equipped.get("mainhand")
+        if isinstance(mainhand, dict):
+            item = str(mainhand.get("type", "none")).strip()
+            qty = int(mainhand.get("quantity", 1) or 0)
+            if item and item not in ("none", "air") and qty > 0:
+                return item
+    slots = parse_inventory(info)
+    slot_idx = max(0, min(8, int(selected_slot) - 1))
+    if slot_idx in slots:
+        return slots[slot_idx][0]
+    return "empty_hand"
+
+
 def _resolve_ingredient(req: str, counts: Counter[str], needed: int) -> list[tuple[str, int]] | None:
     """Return concrete [(item_id, take_count), ...] satisfying `req`, or None."""
     if req == "#logs":

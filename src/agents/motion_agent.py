@@ -333,6 +333,7 @@ class MotionAgent:
         dtype: str = "bf16",
         deterministic: bool = False,
         reset_memory_on_goal: bool = False,
+        reset_memory_on_motion_change: bool = True,
         obs_size: tuple[int, int] = (128, 128),
         temperature: float = 1.0,
         top_p: float | None = None,
@@ -342,6 +343,7 @@ class MotionAgent:
         self.amp_dtype = _resolve_amp_dtype(dtype) if self.device.type == "cuda" else None
         self.deterministic = bool(deterministic)
         self.reset_memory_on_goal = bool(reset_memory_on_goal)
+        self.reset_memory_on_motion_change = bool(reset_memory_on_motion_change)
         self.obs_size = (int(obs_size[0]), int(obs_size[1]))
         self.temperature = float(temperature)
         self.top_p = float(top_p) if top_p is not None else None
@@ -385,9 +387,10 @@ class MotionAgent:
         self.active_goal = goal
         raw_motion = (goal.metadata or {}).get("motion") or goal.instruction or "none"
         motion_str = normalize_motion_instruction(str(raw_motion))
+        motion_changed = motion_str != self.active_motion
         self.active_motion = motion_str
         self._cached_embed = self._encode_motion_cached(motion_str)
-        if self.reset_memory_on_goal:
+        if self.reset_memory_on_goal or (self.reset_memory_on_motion_change and motion_changed):
             with torch.inference_mode():
                 self._state_in = self.policy.initial_state(batch_size=1)
 

@@ -671,9 +671,6 @@ def grounding_matches_target_hint(object_label: str, target_hint: str) -> bool:
     if obj_fam is None:
         return True
 
-    # Allow digging dirt when searching for stone (stone is underneath dirt)
-    if hint_fam == "stone" and obj_fam == "dirt":
-        return True
     return obj_fam == hint_fam
 
 
@@ -936,6 +933,10 @@ class OpenHALocalS2:
                 max_ticks=self.motion_budget_ticks,
             )
 
+            is_grounding_mode = self.prompt_mode in ("grounding", "grounding_coa", "mix")
+            grounding_rejected = bool(is_grounding_mode and not class_ok)
+            grounding_explored = bool(is_grounding_mode and class_ok and point_yx is None)
+
             self.stats.calls_ok += 1
             return decision, {
                 "latency_ms": round(dt_ms, 1),
@@ -945,6 +946,9 @@ class OpenHALocalS2:
                 "n_frames": n_frames_sent,
                 "motion": norm_motion,
                 "grounding_type": g_type,
+                "grounded_label": obj_label,
+                "grounding_rejected": grounding_rejected,
+                "grounding_explored": grounding_explored,
                 "point_yx": point_yx,
                 "raw_output": content,
                 "needs_s3": False,

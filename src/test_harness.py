@@ -1227,7 +1227,8 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         self.assertFalse(grounding_matches_target_hint("cobblestone", "tree trunk"))
         self.assertFalse(grounding_matches_target_hint("crafting table", "oak_log"))
         self.assertTrue(grounding_matches_target_hint("oak log", "tree trunk"))
-        self.assertTrue(grounding_matches_target_hint("dirt", "stone"))
+        self.assertFalse(grounding_matches_target_hint("dirt", "stone"))
+        self.assertTrue(grounding_matches_target_hint("dirt", "dirt"))
         self.assertTrue(grounding_matches_target_hint("stone", "stone"))
 
         try:
@@ -1238,9 +1239,12 @@ class TestWave45ControlUpgrades(unittest.TestCase):
                 resolve_plan_steps,
             )
 
-            # Legacy single-step fields still resolve cleanly into a 2-step chunk
-            s3d = StrategicSystem3Decision(
+            # Duck-typed legacy single-step object still resolves cleanly into a 2-step chunk
+            from types import SimpleNamespace
+
+            s3d = SimpleNamespace(
                 observation="Need stone beneath dirt.",
+                plan_steps=[],
                 tactical_directive="Mine the stone block.",
                 target_hint="stone",
                 s2_mode="motion_then_ground",
@@ -1253,6 +1257,10 @@ class TestWave45ControlUpgrades(unittest.TestCase):
             self.assertEqual(legacy_steps[0].command, "turn down,attack/mine")
             self.assertEqual(legacy_steps[1].mode, "grounding")
             self.assertEqual(legacy_steps[1].command, "Mine the stone block.")
+
+            # Clean schema: no legacy duplicate motor fields on StrategicSystem3Decision
+            schema_fields = set(StrategicSystem3Decision.model_fields.keys())
+            self.assertEqual(schema_fields, {"observation", "plan_steps", "fallback_commands", "goal_complete"})
 
             # Multi-step receding-horizon action chunk (capped at 3 steps + deduplicated motion tokens)
             chunk_dec = StrategicSystem3Decision(
@@ -1271,7 +1279,7 @@ class TestWave45ControlUpgrades(unittest.TestCase):
             self.assertEqual(resolved[1].command, "turn up")
             self.assertEqual(resolved[2].target_hint, "stone")
 
-            # General body spec prompt: no hardcoded stone dig-down macro
+            # General body spec v3 prompt: no hardcoded stone dig-down or pit-escape macros
             dummy_s3 = StrategicSystem3Orchestrator.__new__(StrategicSystem3Orchestrator)
             dummy_s3.enable_tools = True
             prompt = dummy_s3._build_prompt(
@@ -1281,10 +1289,11 @@ class TestWave45ControlUpgrades(unittest.TestCase):
                 craftable_text="(none)",
                 memory_text="PlanState: phase=init",
                 trigger_reason="poll",
-                proprioception_text="pitch=+10deg (level), yaw=0deg, y=64.0, hp=20.0/20, water=no",
+                proprioception_text="held=wooden_pickaxe, pitch=+10deg (level), yaw=0deg, y=64.0, hp=20.0/20, water=no",
             )
-            self.assertIn("Your Body (2 Lower Layers)", prompt)
-            self.assertIn("General Minecraft Principles", prompt)
+            self.assertIn("Body Spec (Timing, Coordinates & Lower Layers)", prompt)
+            self.assertIn("General Survival Principles", prompt)
+            self.assertIn("held=wooden_pickaxe", prompt)
             self.assertIn("hp=20.0/20", prompt)
             self.assertNotIn("CRITICAL FOR STONE", prompt)
 
@@ -1314,6 +1323,82 @@ class TestWave45ControlUpgrades(unittest.TestCase):
             self.assertEqual([age for age, _, _ in hist60], [120, 60])
         except ModuleNotFoundError:
             pass
+
+    def test_m6g_stage_io_and_chunk_report(self) -> None:
+        from harness.memory import ChunkExecutionReport
+        from local_s2 import LocalS2Decision
+        from tools import get_held_item
+
+        # 1. Held item extraction: mainhand preferred, hotbar fallback, empty_hand default
+        self.assertEqual(
+            get_held_item({"equipped_items": {"mainhand": {"type": "wooden_pickaxe", "quantity": 1}}}),
+            "wooden_pickaxe",
+        )
+        inv_info = {"inventory": {"0": {"type": "dirt", "quantity": 12}, "4": {"type": "stone_pickaxe", "quantity": 1}}}
+        self.assertEqual(get_held_item(inv_info, selected_slot=1), "dirt")
+        self.assertEqual(get_held_item(inv_info, selected_slot=5), "stone_pickaxe")
+        self.assertEqual(get_held_item(inv_info, selected_slot=2), "empty_hand")
+
+        # 2. ChunkExecutionReport + HarnessBridge S2->S3 miss tracking & format_for_s3
+        mem = StructuredMemory()
+        mem.last_chunk_report = ChunkExecutionReport(
+            start_tick=100,
+            steps_planned=["motion:turn down(15t)", "grounding:Mine the stone block.(100t)"],
+            steps_completed=1,
+            end_tick=160,
+            end_reason="target_not_visible",
+            start_pose=CameraPose(0.0, 64.0, 0.0, 0.0, 10.0),
+            end_pose=CameraPose(3.0, 63.0, 4.0, 45.0, 25.0),
+            start_inv={"wooden_pickaxe": 1},
+            end_inv={"wooden_pickaxe": 1, "dirt": 2},
+        )
+        mem.last_chunk_report.record_visibility(0.8)
+        mem.last_chunk_report.record_visibility(0.4)
+
+        bridge = HarnessBridge(memory=mem)
+        frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        bridge.update_snapshot(160, frame, "wooden_pickaxe: 1, dirt: 2", pose=CameraPose(3.0, 63.0, 4.0, 45.0, 25.0))
+
+        dec_rej = LocalS2Decision(observation="Motion: turn right", subtask_id="explore_for")
+        bridge.post_decision(
+            120,
+            dec_rej,
+            frame,
+            None,
+            {"grounded_label": "dirt", "grounding_rejected": True, "grounding_explored": False, "point_yx": None},
+            "poll",
+        )
+        self.assertEqual(bridge.consecutive_s2_grounding_misses, 1)
+        bridge.post_decision(
+            140,
+            dec_rej,
+            frame,
+            None,
+            {"grounded_label": "", "grounding_rejected": False, "grounding_explored": True, "point_yx": None},
+            "poll",
+        )
+        self.assertEqual(bridge.consecutive_s2_grounding_misses, 2)
+
+        *_, s3_mem_text, _ = bridge.read_for_s3(history_count=0)
+        self.assertIn("Last chunk (60t, 1/2 steps, status=target_not_visible)", s3_mem_text)
+        self.assertIn("dPitch=+45deg, dYaw=+15deg, dY=-1.0, dXZ=5.0m", s3_mem_text)
+        self.assertIn("dInv=dirt:+2", s3_mem_text)
+        self.assertIn("rejected_wrong_class={dirt:1}", s3_mem_text)
+        self.assertIn("not_visible_explore=1", s3_mem_text)
+        self.assertIn("mean_vis=0.60", s3_mem_text)
+
+        # Valid grounding hit resets miss streak
+        dec_ok = LocalS2Decision(observation="Grounding: mine stone [500, 500]", subtask_id="acquire_resource")
+        bridge.post_decision(
+            165,
+            dec_ok,
+            frame,
+            None,
+            {"grounded_label": "stone", "grounding_rejected": False, "grounding_explored": False, "point_yx": [500, 500]},
+            "poll",
+        )
+        self.assertEqual(bridge.consecutive_s2_grounding_misses, 0)
+        self.assertEqual(mem.last_chunk_report.s2_grounded.get("stone"), 1)
 
 
 if __name__ == "__main__":

@@ -586,36 +586,12 @@ class StrategicSystem3Decision(BaseModel):
             "(superseded when a fresh S3 update arrives)."
         ),
     )
-    tactical_directive: str = Field(
-        default="",
-        description=(
-            "Summary grounding directive for display/fallback (e.g. 'Mine the oak log from the tree.'). "
-            "When plan_steps is provided, plan_steps is authoritative."
-        ),
-    )
-    target_hint: str = Field(
-        default="",
-        description="Short visual target name for local S2 (e.g. 'oak_log', 'stone', 'sheep').",
-    )
-    s2_mode: Literal["grounding", "motion", "motion_then_ground"] = Field(
-        default="grounding",
-        description="Legacy single-step execution mode (used only if plan_steps is empty).",
-    )
-    motion_command: str = Field(
-        default="",
-        description="Legacy Motion_policy command (used only if plan_steps is empty).",
-    )
-    motion_ticks: int = Field(
-        default=60,
-        ge=15,
-        le=240,
-        description="Legacy motion duration in ticks (used only if plan_steps is empty).",
-    )
     fallback_commands: list[str] = Field(
         default_factory=list,
         description=(
-            "Optional ordered list (0-8) of deterministic crafting/equip commands to execute NOW in one batch "
-            "(e.g. ['craft:planks', 'craft:planks', 'craft:planks', 'craft:crafting_table', 'craft:sticks', 'craft:wooden_pickaxe', 'equip:wooden_pickaxe'])."
+            "Optional ordered list (0-8) of deterministic crafting/equip commands executed synchronously "
+            "BEFORE plan_steps[0] (e.g. ['craft:planks', 'craft:planks', 'craft:planks', "
+            "'craft:crafting_table', 'craft:sticks', 'craft:wooden_pickaxe', 'equip:wooden_pickaxe'])."
         ),
     )
     goal_complete: bool = Field(
@@ -657,7 +633,8 @@ def resolve_plan_steps(decision: StrategicSystem3Decision) -> list[StrategicStep
         if not cmd:
             continue
         ticks = max(8, min(200, int(st.ticks or (40 if mode == "motion" else 100))))
-        hint = (st.target_hint or ("" if mode == "motion" else (decision.target_hint or ""))).strip()
+        fallback_hint = str(getattr(decision, "target_hint", "") or "")
+        hint = (st.target_hint or ("" if mode == "motion" else fallback_hint)).strip()
         steps.append(StrategicStep(mode=mode, command=cmd, target_hint=hint, ticks=ticks))
 
     if steps:
@@ -765,46 +742,48 @@ class StrategicSystem3Orchestrator:
         return (
             f"You are System 3, the high-level strategic player for a Minecraft survival agent.\n"
             f"{history_line}"
-            f"You do not press raw keys directly; you play by emitting:\n"
-            f"(a) deterministic crafting/equipping `fallback_commands` whenever materials are ready, and\n"
-            f"(b) a receding-horizon action chunk `plan_steps` (1-3 ordered steps in CraftJarvis vocabulary) "
-            f"for your two lower layers. Fresh S3 updates will replace remaining steps before they finish.\n\n"
-            f"## Your Body (2 Lower Layers)\n"
-            f"- `mode='grounding'` -> Local S2 (OpenHA-7B) + ROCKET-3: a stateless 1-frame visual pointer and "
-            f"closed-loop visuomotor policy. It sees ONLY the current camera frame (no inventory, no memory, no "
-            f"pitch/yaw, no health/depth). It excels at locking onto and mining, hunting, or approaching a target "
-            f"that is CURRENTLY VISIBLE in the frame when given a short CraftJarvis imperative "
-            f"(e.g. 'Mine the oak log from the tree.', 'Mine the stone block.', 'Kill the sheep.'). "
-            f"It cannot see off-screen targets or decide to re-aim the camera on its own.\n"
-            f"- `mode='motion'` -> Local S1 (Motion_policy-2509): an open-loop egocentric motor policy that "
-            f"executes comma-separated CraftJarvis motion tokens (`move forward/backward/left/right`, `sprint`, "
-            f"`sneak`, `jump`, `turn up/down/left/right`, `attack/mine`, `place/use`) for `ticks` (20 ticks = 1 s). "
-            f"Never repeat a token inside one command (write `turn left`, not `turn left,turn left` — magnitude "
-            f"is controlled by `ticks`). Camera turns (`turn up/down/left/right`) slew fast at ~4-6 deg/tick "
-            f"(~80-120 deg/s), so use short `10-20` tick turns to level pitch or pan ~60-90 deg (40-60t overshoots "
-            f"to +/-90 deg). Because it is open-loop, it does NOT visually check for obstacles or hazards while "
-            f"running; prefer short `motion` framing/locomotion steps followed by a `grounding` step so ROCKET-3 "
-            f"stays engaged on targets.\n\n"
-            f"## General Minecraft Principles\n"
-            f"1. Tech tree & crafting: gather enough raw materials before crafting intermediate items "
-            f"(e.g. >=3 wood logs before planks/table/sticks/wooden_pickaxe). Once materials are ready, batch "
-            f"the full craft+equip chain in one `fallback_commands` list (up to 8 commands) in dependency order. "
-            f"Never craft duplicate tools/tables/furnaces already in inventory, and never repeat a failed command "
-            f"unless inventory changed. Equip the appropriate tool before mining harder blocks, and stay focused "
-            f"on the next unmet objective stage instead of gathering extra earlier resources.\n"
-            f"2. Spatial, bodily & terrain awareness: reason from BOTH the current image and Proprioception "
-            f"(camera pitch/yaw, altitude y, displacement, health, water/air). Think like a skilled Minecraft "
-            f"player about where you are looking, how terrain is structured, and how to stay safe and mobile "
-            f"(remember you can only jump 1 block high — if blocked by a taller wall or enclosure, carve a step "
-            f"with `attack/mine` or build up with `jump,place/use` rather than repeatedly jumping into the wall).\n"
-            f"3. High-level chunking: chain 2-3 complementary steps in `plan_steps` when a single step is not "
-            f"enough (e.g. frame/orient camera or reposition with `motion`, then interact with `grounding`, or "
-            f"re-frame after a motion). Never put crafting/equipping inside `plan_steps` (`fallback_commands` "
-            f"execute immediately). For `mode='grounding'`, always set a clean short CraftJarvis imperative and "
-            f"`target_hint` (and also mirror the main grounding target in `tactical_directive`/`target_hint`).\n"
-            f"4. Adaptation: respect PlanState failures, DEPS explanations, and exhausted zones; change direction "
-            f"or approach when an attempt stalls.\n"
-            f"5. Completion: set `goal_complete=true` (with `fallback_commands=[]`) ONLY when EVERY required item "
+            f"You do not press raw keys directly. You control your body by emitting:\n"
+            f"(a) `fallback_commands`: 0-8 synchronous crafting/equipping commands executed IMMEDIATELY before `plan_steps[0]`, and\n"
+            f"(b) `plan_steps`: an ordered receding-horizon chunk of 1-3 CraftJarvis steps for your lower layers.\n\n"
+            f"## Body Spec (Timing, Coordinates & Lower Layers)\n"
+            f"- **Async timing**: Your calls take ~3-4 s (60-80 ticks; 20 ticks = 1 s). A fresh S3 reply replaces any "
+            f"remaining steps from the previous chunk. If a `motion`-only chunk finishes before your next reply arrives, "
+            f"the body **holds still (no-op)** and wakes you (`motion_chunk_done`) to re-observe.\n"
+            f"- **Pose & hand**: `pitch=0deg` is level horizon, `+90deg` is straight down, `-90deg` is straight up; "
+            f"`yaw` increases turning right and decreases turning left; `y` is altitude in blocks; `held` is the item "
+            f"currently in your active hand (`empty_hand` if empty).\n"
+            f"- **`mode='grounding'` -> Local S2 (OpenHA-7B) + S1 (ROCKET-3)**:\n"
+            f"  * OpenHA sees ONLY the single current 384x216 frame and a short CraftJarvis imperative "
+            f"(`Mine the <block>.`, `Kill the <mob>.`, `Approach the <object>.`) plus `target_hint` — extra prose or "
+            f"spatial instructions are ignored.\n"
+            f"  * OpenHA strictly matches `target_hint`'s class (`oak_log`, `stone`, `dirt`, `sheep`, etc.) and ONLY "
+            f"locks onto targets CURRENTLY VISIBLE in the frame. If the requested class is not visible, OpenHA rejects "
+            f"wrong-class blocks and wakes you (`target_not_visible`).\n"
+            f"  * Once locked, ROCKET-3 runs closed-loop visuomotor control (~100t budget) and re-grounds automatically "
+            f"on visibility loss, stall, or inventory gain.\n"
+            f"- **`mode='motion'` -> Local S1 (`Motion_policy-2509`)**:\n"
+            f"  * Open-loop egocentric motor policy taking comma-separated tokens: `move forward`, `move backward`, "
+            f"`move left`, `move right`, `sprint`, `sneak`, `jump`, `turn up`, `turn down`, `turn left`, `turn right`, "
+            f"`attack/mine`, `place/use`.\n"
+            f"  * Never repeat a token inside one command — `ticks` controls duration/magnitude. Camera turns slew at "
+            f"**~4-6 deg/tick (~80-120 deg/s)**, so `10-20` ticks changes pitch/yaw by ~50-100 deg.\n"
+            f"  * Open-loop: does not visually track targets or check obstacles while running. `place/use` places "
+            f"whatever block is currently in `held` (equip a placeable block via `fallback_commands` first); mining "
+            f"harder blocks requires equipping the appropriate tool first.\n"
+            f"- **`fallback_commands` (synchronous tools)**:\n"
+            f"  * `craft:planks` converts 1 log -> 4 planks per call (never emit more calls than available logs). "
+            f"Crafting does NOT auto-equip — include `equip:<item>` in the same batch when you want to hold it.\n\n"
+            f"## General Survival Principles\n"
+            f"1. **Tech tree & focus**: Gather enough raw materials before crafting intermediates, batch full "
+            f"craft+equip chains in dependency order, never duplicate single-instance tools/stations already owned, "
+            f"never repeat failed commands without inventory change, and stay focused on the next unmet goal stage.\n"
+            f"2. **Spatial & bodily reasoning**: Use the visual history frames, Proprioception (`held`, `pitch/yaw/y`, "
+            f"`hp/water/air`), and the Last Chunk Report (`dPitch/dYaw/dY/dXZ`, `dInv`, S2 grounding feedback) to judge "
+            f"what actually happened and adapt your next chunk. Remember standard Minecraft physics (1-block jump limit, "
+            f"tool tiers, hazards).\n"
+            f"3. **Clean chunks**: Chain 1-3 complementary steps in `plan_steps` (e.g. orient/reposition with `motion`, "
+            f"then interact with `grounding`). Never put crafting/equipping in `plan_steps`.\n"
+            f"4. **Completion**: Set `goal_complete=true` (with `fallback_commands=[]`) ONLY when EVERY required item "
             f"in the objective is verified present in Ground-truth inventory.\n\n"
             f"## Current State\n"
             f"Overall objective: {goal}\n"
