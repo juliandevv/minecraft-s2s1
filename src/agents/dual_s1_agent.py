@@ -95,6 +95,8 @@ class DualS1Agent:
         self.active_goal: GoalSpec | None = None
         self.has_target_mask: bool = False
         self.last_mask_area_frac: float = 0.0
+        self.last_goal_mask: np.ndarray | None = None
+        self.last_goal_image: np.ndarray | None = None
         self.backend_ticks: dict[str, int] = {"rocket": 0, "motion": 0}
 
     def reset(self) -> None:
@@ -104,6 +106,8 @@ class DualS1Agent:
         self.active_goal = None
         self.has_target_mask = False
         self.last_mask_area_frac = 0.0
+        self.last_goal_mask = None
+        self.last_goal_image = None
         self.backend_ticks = {"rocket": 0, "motion": 0}
 
     def record_env_action(self, env_action: dict[str, Any]) -> None:
@@ -121,6 +125,8 @@ class DualS1Agent:
             self.rocket.set_goal(goal)
             self.has_target_mask = bool(getattr(self.rocket, "has_target_mask", False))
             self.last_mask_area_frac = float(getattr(self.rocket, "last_mask_area_frac", 0.0))
+            self.last_goal_mask = getattr(self.rocket, "last_goal_mask", None)
+            self.last_goal_image = getattr(self.rocket, "last_goal_image", None)
         else:
             self.active_backend = "motion"
             raw_motion = (goal.metadata or {}).get("motion") or goal.instruction or ""
@@ -137,6 +143,8 @@ class DualS1Agent:
             self.motion.set_goal(motion_goal)
             self.has_target_mask = False
             self.last_mask_area_frac = 0.0
+            self.last_goal_mask = None
+            self.last_goal_image = None
 
     def act(self, obs: Any) -> tuple[dict[str, np.ndarray], PolicyContext]:
         if self.active_backend == "rocket":

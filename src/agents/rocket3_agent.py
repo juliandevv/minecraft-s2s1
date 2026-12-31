@@ -87,6 +87,8 @@ class Rocket3Agent:
         self.active_goal: GoalSpec | None = None
         self.has_target_mask: bool = False
         self.last_mask_area_frac: float = 0.0
+        self.last_goal_mask: np.ndarray | None = None
+        self.last_goal_image: np.ndarray | None = None
         self.reset()
 
     def _compute_goal_cache(self) -> None:
@@ -118,6 +120,9 @@ class Rocket3Agent:
         self._goal_mask_t = torch.zeros((1, 1, h, w), dtype=torch.uint8, device=self.device)
         self._goal_obj_id_t = torch.tensor([[-1]], dtype=torch.long, device=self.device)
         self.has_target_mask = False
+        self.last_mask_area_frac = 0.0
+        self.last_goal_mask = None
+        self.last_goal_image = None
         self._compute_goal_cache()
 
     def reset(self) -> None:
@@ -179,6 +184,8 @@ class Rocket3Agent:
             self._goal_obj_id_t = torch.tensor([[obj_id]], dtype=torch.long, device=self.device)
             self.has_target_mask = bool(goal_mask_np.sum() > 0)
             self.last_mask_area_frac = float(goal_mask_np.mean())
+            self.last_goal_mask = goal_mask_np.copy()
+            self.last_goal_image = goal.goal_image.copy() if goal.goal_image is not None else goal_img_np.copy()
             self._compute_goal_cache()
 
         if self.reset_memory_on_goal:

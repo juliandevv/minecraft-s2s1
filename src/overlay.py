@@ -62,12 +62,30 @@ def draw_hud(
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Spatial overlays for ROCKET-3 (S2 pointed target crosshair/box + live ROCKET-3 predicted centroid)
+    # Spatial overlays for ROCKET-3 (SAM-2 mask tint + ER-2/S2 pointed crosshair/box + live ROCKET-3 predicted centroid)
     s2_pt = state.get("s2_pt")
     s2_box = state.get("s2_box")
+    s1_active_low = str(state.get("s1_active") or state.get("backend") or "").lower()
     switch_age = tick - state.get("last_switch_tick", -9999)
+
+    # Render full-frame SAM-2 mask tint + contour right after a ground_target switch (first 40 ticks = 2s)
+    sam_mask_img = state.get("sam_mask_img")
+    if sam_mask_img is not None and s1_active_low == "rocket" and switch_age <= 40:
+        m_resized = sam_mask_img.resize((w, h), Image.NEAREST)
+        m_arr = np.asarray(m_resized, dtype=np.uint8) > 127
+        if np.any(m_arr):
+            # Subtle translucent cyan fill + crisp bright cyan 1px outline
+            padded = np.pad(m_arr, 1, mode="constant", constant_values=False)
+            eroded = padded[1:-1, 1:-1] & padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:]
+            edge = m_arr & (~eroded)
+            mask_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+            mask_rgba[m_arr] = (0, 225, 255, 65)
+            mask_rgba[edge] = (0, 255, 255, 235)
+            overlay = Image.alpha_composite(overlay, Image.fromarray(mask_rgba, mode="RGBA"))
+            draw = ImageDraw.Draw(overlay)
+
     if switch_age <= 60:
-        # Show Gemini's pointed box/crosshair for 3s after switch
+        # Show Gemini/ER-2 pointed box/crosshair for 3s after switch
         if isinstance(s2_box, (list, tuple)) and len(s2_box) == 4:
             y0 = int(round(s2_box[0] / 1000.0 * h))
             x0 = int(round(s2_box[1] / 1000.0 * w))
@@ -78,17 +96,41 @@ def draw_hud(
             py = int(round(s2_pt[0] / 1000.0 * h))
             px = int(round(s2_pt[1] / 1000.0 * w))
             r = 8
-            draw.ellipse([(px - r, py - r), (px + r, py + r)], outline=(0, 235, 255, 235), width=2)
-            draw.line([(px - 13, py), (px + 13, py)], fill=(0, 235, 255, 235), width=2)
-            draw.line([(px, py - 13), (px, py + 13)], fill=(0, 235, 255, 235), width=2)
+            draw.ellipse([(px - r, py - r), (px + r, py + r)], outline=(255, 235, 0, 245), width=2)
+            draw.line([(px - 13, py), (px + 13, py)], fill=(255, 235, 0, 245), width=2)
+            draw.line([(px, py - 13), (px, py + 13)], fill=(255, 235, 0, 245), width=2)
+            pt_lbl = "ER2" if state.get("is_er") else "S2"
+            draw.text((min(w - 30, px + 10), max(64, py - 12)), pt_lbl, fill=(255, 235, 0, 255), font=font_sm)
 
     pred_pt = state.get("pred_pt")
     vis_val = state.get("vis")
-    if isinstance(pred_pt, (list, tuple)) and len(pred_pt) == 2 and isinstance(vis_val, (int, float)) and vis_val >= 0.35:
-        # ROCKET-3 predicted target centroid (normalized 0..1 as [x, y] or [y, x])
+    if (
+        s1_active_low != "motion"
+        and isinstance(pred_pt, (list, tuple))
+        and len(pred_pt) == 2
+        and isinstance(vis_val, (int, float))
+        and vis_val >= 0.25
+    ):
+        # ROCKET-3 live predicted target centroid (normalized 0..1 as [x, y])
         px = int(round(max(0.0, min(1.0, float(pred_pt[0]))) * w))
         py = int(round(max(0.0, min(1.0, float(pred_pt[1]))) * h))
-        draw.ellipse([(px - 5, py - 5), (px + 5, py + 5)], fill=(80, 255, 110, 210), outline=(10, 40, 15, 230), width=1)
+        draw.ellipse([(px - 6, py - 6), (px + 6, py + 6)], fill=(60, 255, 110, 215), outline=(10, 40, 15, 245), width=2)
+        draw.line([(px - 10, py), (px + 10, py)], fill=(60, 255, 110, 230), width=1)
+        draw.line([(px, py - 10), (px, py + 10)], fill=(60, 255, 110, 230), width=1)
+        draw.text((min(w - 30, px + 8), max(64, py + 6)), "R3", fill=(90, 255, 130, 255), font=font_sm)
+
+    # Top-right PiP inset showing active SAM-2 goal mask on O_g while ROCKET-3 is active
+    goal_pip_img = state.get("goal_pip_img")
+    if goal_pip_img is not None and s1_active_low == "rocket":
+        pw, ph = goal_pip_img.size
+        px0 = w - pw - 8
+        py0 = 66
+        draw.rectangle([(px0 - 2, py0 - 15), (px0 + pw + 2, py0 + ph + 2)], fill=(12, 16, 24, 215), outline=(0, 225, 255, 235), width=1)
+        fid_tag = state.get("switch_fid") or ""
+        reproj_tag = state.get("reproj_status") or ""
+        pip_hdr = f"SAM2 {fid_tag} {reproj_tag}".strip()
+        draw.text((px0 + 2, py0 - 14), pip_hdr[:24], fill=(140, 240, 255, 255), font=font_sm)
+        overlay.paste(goal_pip_img.convert("RGBA"), (px0, py0))
 
     # Top bar: S1 active controller badge, subtask, tick/time, Hz, V/VIS, inventory
     top_h = 60
@@ -199,13 +241,14 @@ def draw_hud(
         draw.text((8, y_cur), s3_line[:92], fill=(130, 215, 255, 255), font=font_sm)
         y_cur += 16
 
-    header = f"S2 {s2_age} [{s2_status}] {s2_lat_str}"
+    brain_tag = "ER-2" if state.get("is_er") else "S2"
+    header = f"{brain_tag} {s2_age} [{s2_status}] {s2_lat_str}"
     if s2_fb:
         header += f" | TOOL: {s2_fb}"
     if s2_err:
         header += f" | ERR: {s2_err[:36]}"
     header_color = (255, 195, 100, 255) if not s2_err else (255, 110, 110, 255)
-    draw.text((8, y_cur), header[:88], fill=header_color, font=font_sm)
+    draw.text((8, y_cur), header[:94], fill=header_color, font=font_sm)
     y_cur += 16
 
     for idx, line in enumerate(wrapped):
@@ -251,6 +294,11 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
         "pred_pt": None,
         "s2_pt": None,
         "s2_box": None,
+        "sam_mask_img": None,
+        "goal_pip_img": None,
+        "switch_fid": None,
+        "reproj_status": None,
+        "is_er": False,
         "last_switch_tick": -9999,
         "last_stall_tick": -9999,
         "last_handoff_tick": -9999,
@@ -296,8 +344,40 @@ def render_overlay(video_path: Path, events_path: Path, out_path: Path) -> None:
                     state["mask_pct"] = evt.get("mask_pct", state["mask_pct"])
                     state["s2_pt"] = evt.get("pt")
                     state["s2_box"] = evt.get("box")
+                    state["switch_fid"] = evt.get("frame_id")
+                    state["reproj_status"] = evt.get("reproj_status")
                     if evt.get("s1_active"):
                         state["s1_active"] = evt["s1_active"]
+                    mask_rel = evt.get("mask_path")
+                    if mask_rel:
+                        mp = events_path.parent / str(mask_rel)
+                        state["sam_mask_img"] = Image.open(mp).convert("L") if mp.exists() else None
+                    else:
+                        state["sam_mask_img"] = None
+                    pip_rel = evt.get("goal_pip_path")
+                    if pip_rel:
+                        pp = events_path.parent / str(pip_rel)
+                        state["goal_pip_img"] = Image.open(pp).convert("RGB") if pp.exists() else None
+                    else:
+                        state["goal_pip_img"] = None
+                elif etype == "er_call":
+                    state["is_er"] = True
+                    state["s2_tick"] = int(evt.get("tick", tick))
+                    state["s2_lat_ms"] = evt.get("latency_ms")
+                    dec = evt.get("decision")
+                    if dec:
+                        kind = str(dec.get("kind", "ok"))
+                        if kind == "ground_target":
+                            state["s2_status"] = f"GROUND:{dec.get('action', '')}:{dec.get('label', '')}"
+                        elif kind == "run_motion":
+                            state["s2_status"] = f"MOTION:{dec.get('motion_command', '')}({dec.get('max_ticks', '')}t)"
+                        else:
+                            state["s2_status"] = "FINISH_GOAL"
+                        state["s2_obs"] = dec.get("observation", "")
+                        state["s2_err"] = None
+                    elif evt.get("error"):
+                        state["s2_err"] = str(evt.get("error"))
+                        state["s2_status"] = "error"
                 elif etype == "s3_call":
                     state["s3_tick"] = int(evt.get("tick", tick))
                     d3 = evt.get("decision") or {}

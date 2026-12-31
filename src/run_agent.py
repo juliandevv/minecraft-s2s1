@@ -647,6 +647,42 @@ def main() -> None:
     run_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     video_path = args.out_dir / f"run_{run_stamp}.mp4"
     events_path = args.out_dir / f"run_{run_stamp}_events.jsonl"
+    masks_dir = args.out_dir / f"run_{run_stamp}_masks"
+
+    def _save_goal_mask_artifacts(
+        tick_id: int,
+        goal_frame: np.ndarray | None,
+        goal_mask: np.ndarray | None,
+        pt_yx: tuple[float, float] | None,
+    ) -> tuple[str | None, str | None]:
+        if args.no_video or goal_mask is None or not np.any(goal_mask):
+            return None, None
+        from PIL import Image, ImageDraw
+
+        masks_dir.mkdir(parents=True, exist_ok=True)
+        mask_rel = f"{masks_dir.name}/mask_t{tick_id:05d}.png"
+        mask_u8 = (np.asarray(goal_mask) > 0).astype(np.uint8) * 255
+        Image.fromarray(mask_u8, mode="L").save(args.out_dir / mask_rel)
+
+        pip_rel: str | None = None
+        if goal_frame is not None:
+            pip_w, pip_h = 160, 90
+            base = Image.fromarray(goal_frame).resize((pip_w, pip_h), Image.BILINEAR).convert("RGBA")
+            m_img = Image.fromarray(mask_u8, mode="L").resize((pip_w, pip_h), Image.NEAREST)
+            tint = Image.new("RGBA", (pip_w, pip_h), (0, 235, 255, 115))
+            blank = Image.new("RGBA", (pip_w, pip_h), (0, 0, 0, 0))
+            mask_rgba = Image.composite(tint, blank, m_img)
+            comp = Image.alpha_composite(base, mask_rgba)
+            if pt_yx is not None:
+                d = ImageDraw.Draw(comp)
+                py = int(round(float(pt_yx[0]) / 1000.0 * pip_h))
+                px = int(round(float(pt_yx[1]) / 1000.0 * pip_w))
+                d.ellipse([(px - 4, py - 4), (px + 4, py + 4)], outline=(255, 255, 0, 255), width=2)
+                d.line([(px - 7, py), (px + 7, py)], fill=(255, 255, 0, 255), width=1)
+                d.line([(px, py - 7), (px, py + 7)], fill=(255, 255, 0, 255), width=1)
+            pip_rel = f"{masks_dir.name}/pip_t{tick_id:05d}.jpg"
+            comp.convert("RGB").save(args.out_dir / pip_rel, format="JPEG", quality=85)
+        return mask_rel, pip_rel
 
     torch.cuda.reset_peak_memory_stats()
     backend_name, agent = build_agent(
@@ -1190,6 +1226,12 @@ def main() -> None:
                             target_hint=active_target_label,
                         )
                         mask_pct = round(float(getattr(agent, "last_mask_area_frac", 0.0)) * 100.0, 1)
+                        mask_rel, pip_rel = _save_goal_mask_artifacts(
+                            tick,
+                            eff_goal_frame,
+                            getattr(agent, "last_goal_mask", None),
+                            eff_pt,
+                        )
                         with bridge.lock:
                             bridge.subtask_start_tick = tick
                             memory.plan_state.set_phase(f"{er_dec.action}:{er_dec.label}", er_dec.label)
@@ -1241,6 +1283,8 @@ def main() -> None:
                                 "pt": list(eff_pt) if eff_pt else None,
                                 "box": None,
                                 "mask_pct": mask_pct,
+                                "mask_path": mask_rel,
+                                "goal_pip_path": pip_rel,
                                 "reproj_3d": reproj_used,
                                 "reproj_status": reproj_status,
                                 "s1_active": getattr(agent, "active_backend", backend_name),
