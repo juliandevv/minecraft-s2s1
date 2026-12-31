@@ -1,0 +1,66 @@
+# Path A (M7a): Gemini Robotics-ER 2 REST unified embodied brain over Dual-S1
+# - Unified Brain (Cloud S3+S2): gemini-robotics-er-2-preview (prompt-cached Body Spec v3,
+#   tagged rolling frame window, native ground_target / run_motion / execute_inventory_tools)
+# - Local S2 (OpenHA-7B): DISABLED (~4.5 GB VRAM saved vs M6h)
+# - S1 (Dual Local Motor): ROCKET-3-1.5x + SAM-2.1-tiny & Motion_policy-2509 (~3-4 GB VRAM)
+
+[sim]
+target_hz = 20
+obs_size = [224, 224]
+render_size = [640, 360]
+gpu_render = false
+max_episode_ticks = 6000
+
+[system1]
+backend = "dual_s1"
+repo_id = "CraftJarvis/ROCKET-3-1.5x"
+filename = "rocket3.ckpt"
+motion_repo_id = "CraftJarvis/Minecraft-Motion_policy-2509"
+dtype = "bf16"
+deterministic = false
+reset_memory_on_goal = false
+pause_on_replan = true
+soft_replan_no_pause = true
+temperature = 1.0
+max_cam_deg = 15.0
+cam_ema_alpha = 0.0
+scan_explore = false
+ego_primitives = false
+include_dig_down = false
+auto_unstick_on_stall = false
+reproject_3d = true
+use_sam2 = true
+include_use_subtasks = true
+explore_motion = "move forward,jump"
+
+[system2]
+provider = "google-genai"
+mode = "er_rest"
+model = "gemini-robotics-er-2-preview"
+media_resolution = "low"
+thinking_level = "low"
+poll_interval_sec = 10.0
+s3_history_frames = 2
+s3_history_interval_ticks = 30
+frame_max_dim = 512
+history_frame_max_dim = 384
+max_records = 8
+max_landmarks = 6
+crafting_memory = true
+rich_s2 = true
+
+[system2_local]
+enabled = false
+
+[detector]
+vis_low_threshold = 0.20
+vis_low_ticks = 20
+vis_drop_delta = 0.45
+vis_drop_sustain_ticks = 10
+val_drop_delta = 0.45
+val_drop_sustain_ticks = 30
+stall_window_ticks = 40
+stall_min_disp_m = 0.35
+cooldown_ticks = 25
+min_ticks_before_failure = 30
+min_inv_gain_for_handoff = 3

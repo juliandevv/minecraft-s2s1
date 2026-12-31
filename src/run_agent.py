@@ -33,6 +33,7 @@ from agents.dual_s1_agent import DualS1Agent
 from agents.motion_agent import MotionAgent
 from agents.rocket3_agent import Rocket3Agent
 from agents.steve1_agent import Steve1Agent
+from er_brain import ER_ACTION_TO_SUBTASK, ERDecision, GeminiEROrchestrator
 from harness.bridge import (
     HarnessBridge,
     StallUnstickReflex,
@@ -309,6 +310,71 @@ def s2_worker_loop(
             print(f"[s2 @ tick {tick}] ERROR: {meta}", flush=True)
 
 
+def er_worker_loop(
+    bridge: HarnessBridge,
+    er_brain: GeminiEROrchestrator,
+    goal: str,
+    poll_interval_sec: float,
+    history_frames: int = 2,
+) -> None:
+    while not bridge.stop_event.is_set():
+        bridge.replan_event.wait(timeout=poll_interval_sec)
+        bridge.replan_event.clear()
+        if bridge.stop_event.is_set():
+            break
+
+        (
+            tick,
+            cur_fid,
+            frame,
+            pose,
+            tagged_hist,
+            inv_summary,
+            proprio_text,
+            memory_text,
+            reason,
+            gen,
+        ) = bridge.read_for_er(history_count=history_frames)
+        if frame is None:
+            continue
+
+        tool_exec = bridge.execute_tools_sync if er_brain.enable_tools else None
+        decision, meta = er_brain.decide(
+            frame_id=cur_fid,
+            frame_rgb=frame,
+            pose=pose,
+            goal=goal,
+            inventory_summary=inv_summary,
+            memory_text=memory_text,
+            trigger_reason=reason,
+            proprioception_text=proprio_text,
+            history_frames=tagged_hist if history_frames > 0 else None,
+            tool_executor=tool_exec,
+        )
+        bridge.post_er_decision(tick, decision, cur_fid, frame, pose, meta, reason, gen=gen)
+        if decision is not None:
+            watches_str = [(w.item, w.count) for w in (decision.wake_on_inv or [])]
+            if decision.kind == "ground_target":
+                act_str = (
+                    f"ground_target(fid={decision.frame_id}, pt={decision.point_yx}, "
+                    f"act={decision.action}, lbl={decision.label!r}, t={decision.max_ticks})"
+                )
+            elif decision.kind == "run_motion":
+                act_str = f"run_motion({decision.motion_command!r}, t={decision.max_ticks})"
+            else:
+                act_str = "finish_goal()"
+            print(
+                f"[er-rest @ tick {tick}] trigger={reason} gen={gen} {act_str} "
+                f"wake={watches_str} rounds={meta.get('native_tool_rounds', 0)} "
+                f"({meta.get('latency_ms')} ms, tok={meta.get('input_tokens')}/{meta.get('output_tokens')}, "
+                f"cached={meta.get('cached_tokens', 0)}, think={meta.get('thoughts_tokens', 0)}) "
+                f"| {decision.observation}",
+                flush=True,
+            )
+        elif meta.get("skipped") != "backoff":
+            print(f"[er-rest @ tick {tick}] ERROR: {meta}", flush=True)
+
+
 def build_agent(
     cfg: dict[str, Any],
     backend_override: str | None,
@@ -436,6 +502,7 @@ def main() -> None:
     parser.add_argument("--s3-history-frames", type=int, default=None, help="Number of rolling past frames sent to S3 (0 = current only)")
     parser.add_argument("--s3-history-interval", type=int, default=None, help="Tick interval between S3 rolling history frames (e.g. 30 or 60)")
     parser.add_argument("--s3-tool-mode", type=str, default=None, choices=["json_batch", "native_tools"], help="S3 inventory tool mode (json_batch vs native_tools)")
+    parser.add_argument("--brain-mode", type=str, default="auto", choices=["auto", "er_rest"], help="Override high-level brain mode (e.g. er_rest for Gemini Robotics-ER 2 REST)")
     parser.add_argument(
         "--init-cmd",
         action="append",
@@ -495,12 +562,23 @@ def main() -> None:
     )
 
     local_s2_cfg = cfg.get("system2_local", {})
-    three_layer = bool(local_s2_cfg.get("enabled", False)) or bool(args.local_s2_url)
+    er_rest = (args.brain_mode == "er_rest") or (str(s2_cfg.get("mode", "")).strip().lower() == "er_rest")
+    three_layer = (not er_rest) and (bool(local_s2_cfg.get("enabled", False)) or bool(args.local_s2_url))
     local_s2: LocalTacticalS2 | OpenHALocalS2 | None = None
     s3: StrategicSystem3Orchestrator | None = None
     s2: SpatialSystem2Orchestrator | None = None
+    er_brain: GeminiEROrchestrator | None = None
 
-    if three_layer:
+    if er_rest:
+        er_brain = GeminiEROrchestrator(
+            model=str(s2_cfg.get("model", "gemini-robotics-er-2-preview")),
+            media_resolution=str(s2_cfg.get("media_resolution", "low")),
+            thinking_level=str(s2_cfg.get("thinking_level", "low")),
+            frame_max_dim=int(s2_cfg.get("frame_max_dim", 512)),
+            history_frame_max_dim=int(s2_cfg.get("history_frame_max_dim", 384)),
+            enable_tools=not args.no_tools,
+        )
+    elif three_layer:
         local_url = args.local_s2_url or str(local_s2_cfg.get("base_url", "http://127.0.0.1:8080"))
         local_mode = str(local_s2_cfg.get("mode", "tactical_json")).strip().lower()
         if local_mode.startswith("openha_"):
@@ -734,7 +812,15 @@ def main() -> None:
 
     poll_interval = float(args.poll_interval if args.poll_interval is not None else s2_cfg.get("poll_interval_sec", 5.0))
     s3_worker: threading.Thread | None = None
-    if three_layer and local_s2 is not None and s3 is not None:
+    if er_rest and er_brain is not None:
+        worker = threading.Thread(
+            target=er_worker_loop,
+            args=(bridge, er_brain, args.goal, poll_interval, s3_history_frames),
+            daemon=True,
+        )
+        worker.start()
+        init_gen = bridge.request_replan(0, "init")
+    elif three_layer and local_s2 is not None and s3 is not None:
         bridge.set_directive(args.goal, "")
         local_poll = float(local_s2_cfg.get("poll_interval_sec", 10.0))
         worker = threading.Thread(
@@ -811,6 +897,7 @@ def main() -> None:
     s3_inv_watches: list[tuple[str, int]] = []
     s3_active_step_mode: str = ""
     s3_step_end_tick: int = -1
+    er_motion_end_tick: int = -1
     waiting_for_s3_after_motion: bool = False
     s3_motion_wait_start_tick: int = 0
     consecutive_pose_stalls: int = 0
@@ -849,9 +936,8 @@ def main() -> None:
             if cur_pos is not None:
                 last_pos = cur_pos
 
-            # Consume any new System 3 strategic decision (non-blocking, 3-layer mode only)
-            if three_layer:
-                # Service any synchronous native-tool execution request from S3 on the main sim thread
+            # Service synchronous native-tool RPCs on the main sim thread (shared by M6h 3-layer & M7a er_rest)
+            if three_layer or er_rest:
                 tool_req = bridge.poll_tool_request()
                 if tool_req is not None:
                     req_cmds, req_done, req_box = tool_req
@@ -871,10 +957,304 @@ def main() -> None:
                             memory.plan_state.record_tool_outcome(cmd, ok, msg)
                             memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
                             bridge.events.append({"tick": tick, "type": "tool", "cmd": cmd, "ok": ok, "msg": msg, "native": True})
-                        print(f"[s3-native-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
+                        print(f"[native-tool @ tick {tick}] {cmd} -> ok={ok}: {msg}", flush=True)
                     held_now = env.held_item() if hasattr(env, "held_item") else "unknown"
                     req_box.update({"results": req_results, "inventory": cur_inv_summary, "held": held_now})
                     req_done.set()
+
+            # Path A (M7a): Gemini Robotics-ER 2 unified REST brain
+            if er_rest:
+                if s3_inv_watches:
+                    matched_watch = check_s3_wake_on_inv(s3_inv_watches, cur_inv_counts)
+                    if matched_watch is not None:
+                        s3_inv_watches = []
+                        bridge.update_snapshot(
+                            tick,
+                            frame,
+                            cur_inv_summary,
+                            pose=cur_pose,
+                            craftable_text="",
+                            proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                        )
+                        bridge.request_replan(tick, f"wake_on_inv:{matched_watch}")
+                        print(f"[er-watch @ tick {tick}] reached {matched_watch} -> waking ER 2", flush=True)
+
+                if er_motion_end_tick >= 0 and tick >= er_motion_end_tick:
+                    er_motion_end_tick = -1
+                    with bridge.lock:
+                        if memory.last_chunk_report is not None:
+                            memory.last_chunk_report.steps_completed = 1
+                            memory.last_chunk_report.end_tick = tick
+                            memory.last_chunk_report.end_pose = cur_pose
+                            memory.last_chunk_report.end_inv = dict(cur_inv_counts)
+                            memory.last_chunk_report.end_reason = "motion_chunk_done"
+                    waiting_for_s3_after_motion = True
+                    s3_motion_wait_start_tick = tick
+                    bridge.update_snapshot(
+                        tick,
+                        frame,
+                        cur_inv_summary,
+                        pose=cur_pose,
+                        craftable_text="",
+                        proprioception_text=_format_proprio(cur_pose, detector.current_displacement()),
+                    )
+                    bridge.request_replan(tick, "motion_chunk_done")
+                    print(f"[er-motion @ tick {tick}] motion complete -> holding still & waking ER 2", flush=True)
+
+                er_item = bridge.consume_er_decision()
+                if er_item is not None:
+                    er_dec, fb_fid, fb_frame, fb_pose, er_gen = er_item
+                    if waiting_for_handoff_replan and er_gen < waiting_gen:
+                        with bridge.lock:
+                            bridge.events.append({
+                                "tick": tick,
+                                "type": "stale_decision_dropped",
+                                "dec_gen": er_gen,
+                                "waiting_gen": waiting_gen,
+                            })
+                        er_item = None
+                    elif er_gen >= waiting_gen:
+                        waiting_for_handoff_replan = False
+
+                if er_item is not None:
+                    er_dec, fb_fid, fb_frame, fb_pose, er_gen = er_item
+                    waiting_for_s3_after_motion = False
+                    s3_inv_watches = [
+                        (w.item, int(w.count))
+                        for w in (er_dec.wake_on_inv or [])
+                        if getattr(w, "item", "") and int(getattr(w, "count", 0) or 0) > 0
+                    ]
+
+                    # Close out previous subtask record
+                    inv_delta = {
+                        k: cur_inv_counts.get(k, 0) - subtask_start_inv.get(k, 0)
+                        for k in set(cur_inv_counts) | set(subtask_start_inv)
+                        if cur_inv_counts.get(k, 0) != subtask_start_inv.get(k, 0)
+                    }
+                    if tick > subtask_start_tick:
+                        sub_disp = detector.current_displacement()
+                        rec = SubtaskRecord(
+                            tick_start=subtask_start_tick,
+                            tick_end=tick,
+                            subtask_id=active_subtask_id,
+                            target_label=active_target_label,
+                            interaction_type=active_interaction,
+                            outcome="succeeded" if any(v > 0 for v in inv_delta.values()) else "interrupted",
+                            handoff_reason=last_handoff_reason,
+                            inv_delta=inv_delta,
+                            displacement_m=sub_disp,
+                        )
+                        with bridge.lock:
+                            memory.add_record(rec)
+                            memory.plan_state.record_subtask_outcome(rec, pos_xyz=cur_pos, target_hint=active_target_label)
+                            memory.plan_state.update_milestones_from_inventory(cur_inv_counts)
+
+                    if er_dec.kind == "finish_goal":
+                        goal_completed = True
+                        with bridge.lock:
+                            bridge.events.append({
+                                "tick": tick,
+                                "type": "goal_complete",
+                                "observation": er_dec.observation,
+                                "inventory": cur_inv_summary,
+                            })
+                        print(
+                            f"[er-rest @ tick {tick}] GOAL COMPLETE: {er_dec.observation} | inv={cur_inv_summary}",
+                            flush=True,
+                        )
+                        break
+
+                    if er_dec.kind == "run_motion":
+                        motion_goal = GoalSpec(
+                            skill_id="explore_for",
+                            instruction=f"Motion: {er_dec.motion_command}",
+                            interaction_type="approach",
+                            target_point_yx=None,
+                            goal_image=frame,
+                            max_ticks=er_dec.max_ticks,
+                            metadata={"target_label": er_dec.motion_command, "motion": er_dec.motion_command},
+                        )
+                        agent.set_goal(motion_goal)
+                        subtask_switches += 1
+                        active_subtask_id = "explore_for"
+                        active_target_label = er_dec.motion_command
+                        active_interaction = "approach"
+                        subtask_start_tick = tick
+                        subtask_start_inv = dict(cur_inv_counts)
+                        er_motion_end_tick = tick + er_dec.max_ticks
+                        detector.reset_subtask(
+                            tick=tick,
+                            subtask_id="explore_for",
+                            budget_ticks=er_dec.max_ticks + 20,
+                            initial_inventory=subtask_start_inv,
+                            has_target_mask=False,
+                            subtask_spec=get_subtask("explore_for"),
+                            target_label=er_dec.motion_command,
+                            target_hint="",
+                        )
+                        with bridge.lock:
+                            bridge.subtask_start_tick = tick
+                            memory.plan_state.set_phase(f"motion:{er_dec.motion_command}", "")
+                            memory.last_chunk_report = ChunkExecutionReport(
+                                start_tick=tick,
+                                steps_planned=[f"motion:{er_dec.motion_command}({er_dec.max_ticks}t)"],
+                                steps_completed=0,
+                                end_tick=tick,
+                                end_reason="in_progress",
+                                start_pose=cur_pose,
+                                end_pose=cur_pose,
+                                start_inv=dict(cur_inv_counts),
+                                end_inv=dict(cur_inv_counts),
+                            )
+                            bridge.events.append({
+                                "tick": tick,
+                                "type": "switch",
+                                "subtask": "explore_for",
+                                "interaction": "motion",
+                                "target": er_dec.motion_command,
+                                "pt": None,
+                                "box": None,
+                                "mask_pct": 0.0,
+                                "reproj_3d": False,
+                                "s1_active": getattr(agent, "active_backend", backend_name),
+                            })
+                        print(
+                            f"[er-switch @ tick {tick}] run_motion={er_dec.motion_command!r} ({er_dec.max_ticks}t)",
+                            flush=True,
+                        )
+                    else:
+                        # ground_target -> resolve exact tagged frame_id from ring buffer + guarded 3D re-projection
+                        er_motion_end_tick = -1
+                        pointing_calls += 1
+                        ring_entry = bridge.lookup_frame(er_dec.frame_id)
+                        frame_id_fallback = ring_entry is None
+                        if ring_entry is not None:
+                            src_tick, dec_frame, dec_pose = ring_entry
+                        else:
+                            src_tick, dec_frame, dec_pose = tick, fb_frame, fb_pose
+
+                        eff_goal_frame = dec_frame
+                        eff_pt = tuple(er_dec.point_yx) if er_dec.point_yx else None
+                        eff_box = None
+                        reproj_used = False
+                        reproj_status = "disabled"
+                        if reproject_3d:
+                            eff_goal_frame, eff_pt, eff_box, reproj_used, reproj_status = maybe_reproject_target(
+                                dec_frame=dec_frame,
+                                live_frame=frame,
+                                eff_pt=eff_pt,
+                                eff_box=None,
+                                dec_pose=dec_pose,
+                                cur_pose=cur_pose,
+                                width=int(render_size[0]),
+                                height=int(render_size[1]),
+                                range_m=4.0,
+                            )
+                            if reproj_status == "hit":
+                                reproject_hits += 1
+                            elif reproj_status == "miss":
+                                reproject_misses += 1
+
+                        sub_id = ER_ACTION_TO_SUBTASK.get(er_dec.action, "acquire_resource")
+                        spec = get_subtask(sub_id)
+                        goal_spec = GoalSpec(
+                            skill_id=spec.subtask_id,
+                            instruction=er_dec.observation or f"{er_dec.action} {er_dec.label}",
+                            interaction_type=er_dec.action,
+                            target_point_yx=eff_pt,
+                            target_bbox_yxyx=eff_box,
+                            goal_image=eff_goal_frame,
+                            max_ticks=er_dec.max_ticks,
+                            metadata={
+                                "target_label": er_dec.label,
+                                "frame_id": er_dec.frame_id,
+                                "src_tick": src_tick,
+                            },
+                        )
+                        agent.set_goal(goal_spec)
+                        subtask_switches += 1
+                        active_subtask_id = spec.subtask_id
+                        active_target_label = er_dec.label
+                        active_interaction = er_dec.action
+                        subtask_start_tick = tick
+                        subtask_start_inv = dict(cur_inv_counts)
+                        has_mask = bool(getattr(agent, "has_target_mask", False))
+                        detector.reset_subtask(
+                            tick=tick,
+                            subtask_id=active_subtask_id,
+                            budget_ticks=er_dec.max_ticks,
+                            initial_inventory=subtask_start_inv,
+                            has_target_mask=has_mask,
+                            subtask_spec=spec,
+                            target_label=active_target_label,
+                            target_hint=active_target_label,
+                        )
+                        mask_pct = round(float(getattr(agent, "last_mask_area_frac", 0.0)) * 100.0, 1)
+                        with bridge.lock:
+                            bridge.subtask_start_tick = tick
+                            memory.plan_state.set_phase(f"{er_dec.action}:{er_dec.label}", er_dec.label)
+                            memory.last_chunk_report = ChunkExecutionReport(
+                                start_tick=tick,
+                                steps_planned=[f"ground:{er_dec.action}:{er_dec.label}({er_dec.max_ticks}t)"],
+                                steps_completed=0,
+                                end_tick=tick,
+                                end_reason="in_progress",
+                                start_pose=cur_pose,
+                                end_pose=cur_pose,
+                                start_inv=dict(cur_inv_counts),
+                                end_inv=dict(cur_inv_counts),
+                            )
+                            memory.update_working_state(
+                                active_subtask=active_subtask_id,
+                                active_target=active_target_label,
+                                inventory_summary=cur_inv_summary,
+                                position_xyz=cur_pos,
+                            )
+                            if er_dec.label and eff_pt is not None:
+                                lm_pos = cur_pos
+                                if cur_pose is not None:
+                                    lm_pos = estimate_target_world_xyz(
+                                        cur_pose,
+                                        eff_pt,
+                                        range_m=4.0,
+                                        width=int(render_size[0]),
+                                        height=int(render_size[1]),
+                                    )
+                                memory.add_landmark(
+                                    LandmarkSnapshot(
+                                        tick=tick,
+                                        label=er_dec.label,
+                                        position_xyz=lm_pos,
+                                        note=(er_dec.observation or "")[:80],
+                                        image_thumb=make_landmark_thumb(eff_goal_frame),
+                                    )
+                                )
+                            bridge.events.append({
+                                "tick": tick,
+                                "type": "switch",
+                                "subtask": active_subtask_id,
+                                "interaction": active_interaction,
+                                "target": active_target_label,
+                                "frame_id": er_dec.frame_id,
+                                "frame_age_ticks": max(0, tick - src_tick),
+                                "frame_id_fallback": frame_id_fallback,
+                                "pt": list(eff_pt) if eff_pt else None,
+                                "box": None,
+                                "mask_pct": mask_pct,
+                                "reproj_3d": reproj_used,
+                                "reproj_status": reproj_status,
+                                "s1_active": getattr(agent, "active_backend", backend_name),
+                            })
+                        print(
+                            f"[er-switch @ tick {tick}] ground_target={active_subtask_id} "
+                            f"(s1={getattr(agent, 'active_backend', backend_name)}, fid={er_dec.frame_id}, "
+                            f"age={max(0, tick - src_tick)}t, target={active_target_label!r}, pt={eff_pt}, "
+                            f"mask={mask_pct}%, reproj={reproj_status})",
+                            flush=True,
+                        )
+
+            # Consume any new System 3 strategic decision (non-blocking, 3-layer mode only)
+            if three_layer:
 
                 # S3-declared inventory wake monitors (replaces hardcoded Minecraft milestone/craftable heuristics)
                 if s3_inv_watches:
@@ -1750,8 +2130,12 @@ def main() -> None:
         },
         "final_inventory": env.inventory_summary(),
         "goal_completed": goal_completed,
-        "architecture": "3layer" if three_layer else "2layer",
-        "s2_stats": (local_s2.stats.summary() if (three_layer and local_s2 is not None) else s2.stats.summary()),
+        "architecture": "er_rest" if er_rest else ("3layer" if three_layer else "2layer"),
+        "s2_stats": (
+            er_brain.stats.summary()
+            if (er_rest and er_brain is not None)
+            else (local_s2.stats.summary() if (three_layer and local_s2 is not None) else s2.stats.summary())
+        ),
         "s3_stats": (s3.stats.summary() if (three_layer and s3 is not None) else None),
         "video_path": str(video_path),
         "events_path": str(events_path),

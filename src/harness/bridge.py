@@ -6,6 +6,7 @@ be unit-tested on CPU-only machines.
 
 from __future__ import annotations
 
+import collections
 import threading
 from typing import Any
 
@@ -202,6 +203,11 @@ class HarnessBridge:
 
         self.pending_decision: tuple[Any, np.ndarray, CameraPose | None, int] | None = None
         self.pending_s3_decision: Any | None = None
+        self.pending_er_decision: tuple[Any, str, np.ndarray, CameraPose | None, int] | None = None
+        self._frame_ring: collections.OrderedDict[str, tuple[int, np.ndarray, CameraPose | None]] = (
+            collections.OrderedDict()
+        )
+        self._max_frame_ring: int = 24
         self._pending_tool_req: tuple[list[str], threading.Event, dict[str, Any]] | None = None
         self.events: list[dict[str, Any]] = []
 
@@ -442,3 +448,102 @@ class HarnessBridge:
             req = self._pending_tool_req
             self._pending_tool_req = None
             return req
+
+    def _register_frame_locked(
+        self,
+        tick: int,
+        frame: np.ndarray,
+        pose: CameraPose | None,
+    ) -> str:
+        fid = f"f{int(tick)}"
+        if fid in self._frame_ring:
+            self._frame_ring.move_to_end(fid)
+        else:
+            self._frame_ring[fid] = (int(tick), frame.copy(), pose)
+            while len(self._frame_ring) > self._max_frame_ring:
+                self._frame_ring.popitem(last=False)
+        return fid
+
+    def lookup_frame(self, frame_id: str) -> tuple[int, np.ndarray, CameraPose | None] | None:
+        """Resolve a tagged ``frame_id`` (e.g. ``'f180'``) from the ring buffer."""
+        with self.lock:
+            entry = self._frame_ring.get(str(frame_id or "").strip())
+            if entry is None:
+                return None
+            t, f, p = entry
+            return (t, f.copy(), p)
+
+    def read_for_er(
+        self,
+        history_count: int = 2,
+    ) -> tuple[
+        int,
+        str,
+        np.ndarray | None,
+        CameraPose | None,
+        list[tuple[str, int, np.ndarray, CameraPose | None]],
+        str,
+        str,
+        str,
+        str,
+        int,
+    ]:
+        """Snapshot current + tagged rolling history frames into the ring buffer for ER 2."""
+        with self.lock:
+            if self.latest_frame is None:
+                return (self.current_tick, "", None, None, [], self.latest_inv_summary, "", "", self.pending_reason, self.replan_gen)
+            cur_frame = self.latest_frame.copy()
+            cur_pose = self.latest_pose
+            cur_fid = self._register_frame_locked(self.current_tick, cur_frame, cur_pose)
+
+            tagged_hist: list[tuple[str, int, np.ndarray, CameraPose | None]] = []
+            if history_count > 0:
+                min_age = max(10, self.s3_history_interval_ticks // 2)
+                eligible = [
+                    (t, f, p)
+                    for t, f, p in self.s3_frame_history
+                    if (self.current_tick - t) >= min_age
+                ][-history_count:]
+                for ht, hf, hp in eligible:
+                    hfid = self._register_frame_locked(ht, hf, hp)
+                    tagged_hist.append((hfid, self.current_tick - ht, hf.copy(), hp))
+
+            reason = self.pending_reason
+            self.pending_reason = "poll"
+            gen = self.replan_gen
+            return (
+                self.current_tick,
+                cur_fid,
+                cur_frame,
+                cur_pose,
+                tagged_hist,
+                self.latest_inv_summary,
+                self.latest_proprioception,
+                self.memory.format_for_s3(current_pose=cur_pose),
+                reason,
+                gen,
+            )
+
+    def post_er_decision(
+        self,
+        tick: int,
+        decision: Any | None,
+        fallback_frame_id: str,
+        fallback_frame: np.ndarray,
+        fallback_pose: CameraPose | None,
+        meta: dict[str, Any],
+        reason: str,
+        gen: int = 0,
+    ) -> None:
+        with self.lock:
+            evt: dict[str, Any] = {"tick": tick, "type": "er_call", "trigger": reason, "gen": gen, **meta}
+            if decision is not None:
+                evt["decision"] = decision.model_dump()
+                self.pending_er_decision = (decision, fallback_frame_id, fallback_frame, fallback_pose, gen)
+            self.events.append(evt)
+
+    def consume_er_decision(self) -> tuple[Any, str, np.ndarray, CameraPose | None, int] | None:
+        with self.lock:
+            item = self.pending_er_decision
+            self.pending_er_decision = None
+            return item

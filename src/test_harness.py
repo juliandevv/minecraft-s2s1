@@ -1445,6 +1445,139 @@ class TestWave45ControlUpgrades(unittest.TestCase):
         t.join(timeout=2.0)
         self.assertEqual(out_box["res"]["held"], "wooden_pickaxe")  # type: ignore[index]
 
+    def test_m7a_er_frame_ring_buffer_and_reprojection(self) -> None:
+        bridge = HarnessBridge(memory=StructuredMemory(), s3_history_interval_ticks=30)
+        f0 = np.full((360, 640, 3), 10, dtype=np.uint8)
+        f30 = np.full((360, 640, 3), 30, dtype=np.uint8)
+        f60 = np.full((360, 640, 3), 60, dtype=np.uint8)
+        p0 = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+        p30 = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=5.0)
+        p60 = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=12.0)
+
+        bridge.update_snapshot(0, f0, "empty", pose=p0)
+        bridge.update_snapshot(30, f30, "empty", pose=p30)
+        bridge.update_snapshot(60, f60, "oak_log: 1", pose=p60)
+
+        tick, cur_fid, cur_f, cur_p, hist, inv, _prop, _mem, _reason, _gen = bridge.read_for_er(history_count=2)
+        self.assertEqual(tick, 60)
+        self.assertEqual(cur_fid, "f60")
+        self.assertEqual(inv, "oak_log: 1")
+        self.assertEqual([h[0] for h in hist], ["f0", "f30"])
+        self.assertEqual([h[1] for h in hist], [60, 30])
+
+        # Exact frame lookup from ring buffer + 3D re-projection onto live pose
+        entry = bridge.lookup_frame("f30")
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        src_t, src_f, src_p = entry
+        self.assertEqual(src_t, 30)
+        self.assertEqual(int(src_f[0, 0, 0]), 30)
+        out_f, out_pt, _box, used, status = maybe_reproject_target(
+            dec_frame=src_f,
+            live_frame=f60,
+            eff_pt=(500, 500),
+            eff_box=None,
+            dec_pose=src_p,
+            cur_pose=p60,
+        )
+        self.assertTrue(used)
+        self.assertEqual(status, "hit")
+        self.assertIs(out_f, f60)
+        self.assertIsNotNone(out_pt)
+        self.assertIsNone(bridge.lookup_frame("f9999"))
+
+    def test_m7a_er_orchestrator_tools_and_stats(self) -> None:
+        from types import SimpleNamespace
+        try:
+            from google.genai import types as _genai_types  # noqa: F401
+            from er_brain import ERDecision, GeminiEROrchestrator, build_er_system_instruction
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"Optional dependency not installed on this host: {exc}")
+
+        # Static system instruction is deterministic for prompt caching
+        self.assertEqual(build_er_system_instruction(True), build_er_system_instruction(True))
+
+        class _FakeModels:
+            def __init__(self, responses: list[object]) -> None:
+                self._responses = list(responses)
+                self.calls = 0
+
+            def generate_content(self, model: str, contents: object, config: object) -> object:
+                idx = min(self.calls, len(self._responses) - 1)
+                self.calls += 1
+                return self._responses[idx]
+
+        def _make_resp(fcs: list[tuple[str, dict[str, object]]], in_tok: int = 500, cached: int = 200, out_tok: int = 40, think: int = 80) -> object:
+            fc_objs = [SimpleNamespace(name=n, args=a) for n, a in fcs]
+            return SimpleNamespace(
+                function_calls=fc_objs,
+                candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[]))],
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=in_tok,
+                    cached_content_token_count=cached,
+                    candidates_token_count=out_tok,
+                    thoughts_token_count=think,
+                ),
+            )
+
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        pose = CameraPose(x=0.0, y=64.0, z=0.0, pitch=0.0, yaw=0.0)
+
+        # 1. ground_target with wake_on_inv and cached/thinking token telemetry
+        fake_client = SimpleNamespace(
+            models=_FakeModels([
+                _make_resp([
+                    ("ground_target", {
+                        "frame_id": "f60",
+                        "point_yx": [450, 510],
+                        "action": "mine",
+                        "label": "oak_log",
+                        "max_ticks": 120,
+                        "wake_on_inv": [{"item": "#logs", "count": 3}],
+                        "observation": "Chopping visible oak trunk.",
+                    })
+                ])
+            ])
+        )
+        er = GeminiEROrchestrator(client=fake_client)
+        dec, meta = er.decide("f60", frame, pose, "Get logs", "empty", "PlanState: init")
+        self.assertIsInstance(dec, ERDecision)
+        assert dec is not None
+        self.assertEqual(dec.kind, "ground_target")
+        self.assertEqual(dec.frame_id, "f60")
+        self.assertEqual(dec.point_yx, [450, 510])
+        self.assertEqual(dec.action, "mine")
+        self.assertEqual(len(dec.wake_on_inv), 1)
+        self.assertEqual(meta["cached_tokens"], 200)
+        self.assertEqual(er.stats.summary()["cache_hit_pct"], 40.0)
+
+        # 2. Multi-turn: failed craft blocks speculative finish_goal -> second round recovers via run_motion
+        fake_client2 = SimpleNamespace(
+            models=_FakeModels([
+                _make_resp([
+                    ("execute_inventory_tools", {"commands": ["craft:stone_pickaxe"]}),
+                    ("finish_goal", {"observation": "Speculative finish"}),
+                ]),
+                _make_resp([
+                    ("run_motion", {"command": "turn right,turn right", "ticks": 15, "observation": "Need more cobble."})
+                ]),
+            ])
+        )
+        er2 = GeminiEROrchestrator(client=fake_client2)
+        tool_calls_seen: list[list[str]] = []
+
+        def _fail_tool(cmds: list[str]) -> dict[str, object]:
+            tool_calls_seen.append(cmds)
+            return {"results": [{"cmd": cmds[0], "ok": False, "msg": "missing cobble"}], "inventory": "empty", "held": "empty_hand"}
+
+        dec2, meta2 = er2.decide("f90", frame, pose, "Craft stone_pickaxe", "empty", "PlanState: init", tool_executor=_fail_tool)
+        assert dec2 is not None
+        self.assertEqual(tool_calls_seen, [["craft:stone_pickaxe"]])
+        self.assertEqual(dec2.kind, "run_motion")
+        self.assertEqual(dec2.motion_command, "turn right")
+        self.assertEqual(dec2.max_ticks, 15)
+        self.assertEqual(meta2["native_tool_rounds"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
